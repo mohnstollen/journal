@@ -7,7 +7,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from PySide6.QtCore import QFileSystemWatcher, QSettings, Qt, QTimer
-from PySide6.QtGui import QAction, QCloseEvent, QFont, QKeySequence
+from PySide6.QtGui import QAction, QCloseEvent, QFont, QKeySequence, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QDockWidget, QFileDialog, QLabel, QListWidget, QListWidgetItem, QMainWindow,
     QMessageBox, QTabWidget, QToolBar, QTreeWidget, QTreeWidgetItem,
@@ -17,12 +17,16 @@ from ..core.index import JournalIndex, Todo
 from ..core.links import LinkTarget, parse_link_target, week_link
 from ..core.search import SearchHit
 from ..core.store import JournalStore, read_text, write_text_atomic
+from ..core.versioning import GitError, GitHistory, git_available
 from ..core.weeks import IsoWeek, day_at_line, find_days, week_from_path
 from .dialogs import WeekDialog
 from .document import DocumentTab, SaveResult
 from .heatmap import HeatmapPanel
 from .panels import BacklinkPanel, Jump, OnThisDayPanel, TagPanel, TodoPanel
 from .search_panel import WEEKDAY_DE, SearchPanel
+from .versions import VersionPanel
+
+GIT_IDLE_MS = 3 * 60 * 1000   # so lange nach dem letzten Speichern wird eine Version angelegt
 
 WORD_RE = re.compile(r"\w+", re.UNICODE)
 
@@ -84,7 +88,18 @@ class MainWindow(QMainWindow):
         self.backlink_dock = self._dock("Backlinks", self.backlinks, Qt.RightDockWidgetArea)
         self._known_weeks: set[IsoWeek] = set()
         self._link_targets: list[str] = []
-        for dock in (self.on_this_day_dock, self.todo_dock, self.tag_dock, self.backlink_dock):
+        # Versionierung (lokales Git, nichts wird hochgeladen)
+        self.git = GitHistory(self.store.root)
+        self.versions = VersionPanel()
+        self.versions.git = self.git
+        self.versions.enableRequested.connect(lambda: self.set_versioning(True))
+        self.versions.restoreRequested.connect(self.restore_version)
+        self.version_dock = self._dock("Versionen", self.versions, Qt.RightDockWidgetArea)
+        self.version_dock.visibilityChanged.connect(lambda v: v and self.versions.refresh())
+        self._git_timer = QTimer(self, singleShot=True, interval=GIT_IDLE_MS)
+        self._git_timer.timeout.connect(lambda: self.commit_version(quiet=True))
+        for dock in (self.on_this_day_dock, self.todo_dock, self.tag_dock, self.backlink_dock,
+                     self.version_dock):
             self.tabifyDockWidget(self.search_dock, dock)
             dock.hide()
         self.heatmap = HeatmapPanel(self.index)
@@ -123,6 +138,7 @@ class MainWindow(QMainWindow):
         self.refresh_tree()
         self.refresh_panels()
         self._restore_state()
+        self._apply_versioning_state()
         self._announce_on_this_day()
         QApplication.instance().applicationStateChanged.connect(self._app_state_changed)
 
@@ -159,6 +175,11 @@ class MainWindow(QMainWindow):
         self.act_save = A("Speichern", self.save_current, QKeySequence.Save)
         self.act_close = A("Tab schließen", lambda: self.close_tab(self.tabs.currentIndex()), "Ctrl+W")
         self.act_root = A("Journal-Ordner wählen …", self.choose_root)
+        self.act_versioning = A("Versionierung (Git, nur lokal)", lambda: self.set_versioning(
+            self.act_versioning.isChecked()), checkable=True)
+        self.act_version_now = A("Version jetzt speichern", lambda: self.commit_version(quiet=False))
+        self.act_versions = A("Versionen", lambda: self._show_dock(self.version_dock), "Ctrl+Shift+V",
+                              "Frühere Stände der offenen Woche ansehen und zurückholen")
         self.act_quit = A("Beenden", self.close, QKeySequence.Quit)
         self.act_preview = A("Vorschau", self.toggle_preview, "Ctrl+E",
                              "Splitscreen Markdown | Vorschau", checkable=True)
@@ -207,7 +228,8 @@ class MainWindow(QMainWindow):
         mb = self.menuBar()
         m = mb.addMenu("&Datei")
         for a in (self.act_today, self.act_week, self.act_prev, self.act_next, None,
-                  self.act_save, self.act_close, None, self.act_root, self.act_refresh, None, self.act_quit):
+                  self.act_save, self.act_close, None, self.act_root, self.act_refresh, None,
+                  self.act_versioning, self.act_version_now, None, self.act_quit):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu("&Format")
         for a in (self.act_bold, self.act_italic, self.act_heading, None, self.act_bullet,
@@ -224,10 +246,11 @@ class MainWindow(QMainWindow):
         m.addAction(self.act_tags)
         m.addAction(self.act_heatmap)
         m.addAction(self.act_backlinks)
+        m.addAction(self.act_versions)
         m.addSeparator()
         for dock in (self.tree_dock, self.outline_dock, self.search_dock,
                      self.on_this_day_dock, self.todo_dock, self.tag_dock, self.heatmap_dock,
-                     self.backlink_dock):
+                     self.backlink_dock, self.version_dock):
             m.addAction(dock.toggleViewAction())
 
         tb = QToolBar("Werkzeuge")
@@ -328,6 +351,7 @@ class MainWindow(QMainWindow):
         tab.editor.highlighter.link_exists = self._link_exists
         tab.editor.highlighter.rehighlight()
         tab.saved.connect(lambda _p: self._index_timer.start())
+        tab.saved.connect(lambda _p: self._on_saved_for_git())
         idx = self.tabs.addTab(tab, tab.title)
         self.tabs.setTabToolTip(idx, str(path))
         self.tabs.setCurrentIndex(idx)
@@ -380,6 +404,7 @@ class MainWindow(QMainWindow):
         self._update_words()
         tab = self.current_tab()
         self.backlinks.set_week(tab.week if tab else None)
+        self.versions.set_tab(tab)
         if tab and tab.week:
             self._select_in_tree(tab.week)
 
@@ -438,6 +463,10 @@ class MainWindow(QMainWindow):
         self.watcher.removePaths(self.watcher.directories())
         self.store = JournalStore(Path(d))
         self.search.store = self.store
+        self.commit_version(quiet=True)          # alten Ordner noch sichern
+        self.git = GitHistory(self.store.root)
+        self.versions.git = self.git
+        self._apply_versioning_state()
         self.index = JournalIndex(self.store)
         self.index.refresh()
         for panel in (self.on_this_day, self.todos, self.tag_panel, self.heatmap, self.backlinks):
@@ -622,6 +651,97 @@ class MainWindow(QMainWindow):
         tab.editor.go_to(0, top=True)
         self.statusBar().showMessage(f"Keine Überschrift für den {day:%d.%m.%Y} in {week}", 5000)
 
+    # --- Versionierung ---------------------------------------------------------
+
+    def _versioning_roots(self) -> list[str]:
+        return self.settings.value("versioningRoots", [], type=list) or []
+
+    @property
+    def versioning_on(self) -> bool:
+        return (git_available() and str(self.store.root) in self._versioning_roots()
+                and self.git.is_repo())
+
+    def _apply_versioning_state(self) -> None:
+        on = self.versioning_on
+        self.act_versioning.setChecked(on)
+        self.act_versioning.setEnabled(git_available())
+        if not git_available():
+            self.act_versioning.setToolTip("git ist nicht installiert")
+        self.act_version_now.setEnabled(on)
+        self.versions.enabled = on
+        self.versions.refresh()
+
+    def set_versioning(self, on: bool) -> None:
+        roots = self._versioning_roots()
+        root = str(self.store.root)
+        if on and not self.versioning_on:
+            r = QMessageBox.question(
+                self, "Versionierung einschalten",
+                "Journal speichert dann ein paar Minuten nach dem Schreiben und beim Beenden "
+                "automatisch einen Stand deines Tagebuchs. Frühere Fassungen kannst du unter "
+                "Ansicht → Versionen ansehen und zurückholen.\n\n"
+                f"Dafür wird in {root} ein versteckter Ordner .git angelegt (und eine .gitignore). "
+                "Wird der Ordner von Syncthing synchronisiert, kommt .git in die .stignore – "
+                "jeder Rechner führt dann seine eigene Geschichte.\n\n"
+                "Alles bleibt auf diesem Rechner. Es wird nichts hochgeladen.")
+            if r != QMessageBox.Yes:
+                self.act_versioning.setChecked(False)
+                return
+            try:
+                self.git.init()
+                self.save_all()
+                self.git.commit("Versionierung eingerichtet")
+            except GitError as e:
+                QMessageBox.warning(self, "Versionierung", f"Einrichten fehlgeschlagen:\n{e}")
+                self.act_versioning.setChecked(False)
+                return
+            if root not in roots:
+                self.settings.setValue("versioningRoots", roots + [root])
+            self.statusBar().showMessage("Versionierung eingeschaltet – erster Stand gespeichert", 6000)
+        elif not on and root in roots:
+            self.commit_version(quiet=True)
+            self.settings.setValue("versioningRoots", [x for x in roots if x != root])
+            self.statusBar().showMessage(
+                "Versionierung ausgeschaltet. Die bisherige Geschichte bleibt im Ordner .git.", 8000)
+        self._apply_versioning_state()
+
+    def _on_saved_for_git(self) -> None:
+        if self.versioning_on:
+            self._git_timer.start()
+
+    def commit_version(self, quiet: bool = True) -> str | None:
+        """Legt eine Version an, wenn sich etwas geändert hat."""
+        self._git_timer.stop()
+        if not self.versioning_on:
+            return None
+        if not quiet:
+            self.save_all()
+        try:
+            msg = self.git.commit()
+        except GitError as e:
+            self.statusBar().showMessage(f"Version konnte nicht gespeichert werden: {e}", 8000)
+            return None
+        if msg:
+            self.statusBar().showMessage(f"Version gespeichert: {msg}", 4000)
+            self.versions.refresh()
+        elif not quiet:
+            self.statusBar().showMessage("Keine Änderungen seit der letzten Version", 4000)
+        return msg
+
+    def restore_version(self, text: str, version) -> None:
+        tab = self.current_tab()
+        if tab is None:
+            return
+        c = QTextCursor(tab.editor.document())
+        c.beginEditBlock()
+        c.select(QTextCursor.Document)
+        c.insertText(text)
+        c.endEditBlock()
+        tab.save()
+        self.versions.show_diff()
+        self.statusBar().showMessage(
+            f"Stand vom {version.when:%d.%m.%Y %H:%M} wiederhergestellt – Strg+Z macht es rückgängig", 8000)
+
     # --- Interne Links -------------------------------------------------------
 
     def _link_exists(self, target: LinkTarget) -> bool:
@@ -771,6 +891,7 @@ class MainWindow(QMainWindow):
             e.ignore()
             return
         self.set_focus_mode(False)   # sonst würde das leere Fokus-Layout gespeichert
+        self.commit_version(quiet=True)
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("windowState", self.saveState())
         self.settings.setValue("preview", self.preview_on)
