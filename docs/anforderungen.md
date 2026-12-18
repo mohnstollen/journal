@@ -56,7 +56,7 @@ Stand: 18.12.2026
 
 ### Rückschau, erweitert
 - [x] **„An diesem Tag“**: gleicher Kalendertag in den Vorjahren
-- [ ] **Kalender-Heatmap** (GitHub-Stil): Farbe = Textmenge pro Tag, Klick springt zum Eintrag
+- [x] **Kalender-Heatmap** (GitHub-Stil): Farbe = Textmenge pro Tag, Klick springt zum Eintrag
 - [ ] **Zufälliger Eintrag** zum Stöbern
 - [ ] **Nur-Lesen-Modus** für alte Wochen
 
@@ -78,7 +78,7 @@ Stand: 18.12.2026
 
 ### Ausgabe
 - [ ] **Jahresbuch-Export** als druckfertiges PDF (z. B. für epubli)
-- [ ] **Statistik**: Wörter pro Woche, Schreib-Serie (Streak)
+- [ ] **Statistik**: Wörter pro Woche, Schreib-Serie (Streak) – *Serie und Jahreszahlen sind in der Heatmap, Wörter pro Woche fehlt noch*
 
 ---
 

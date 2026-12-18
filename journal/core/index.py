@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from .store import JournalStore, read_text
@@ -20,6 +20,8 @@ TAG_RE = re.compile(r"(?<![\w#@/&])([#@])(\w(?:[\w-]*\w)?)")
 
 # "- [ ] Text", "* [ ] Text", "1. [ ] Text" (offen) bzw. "[x]" (erledigt)
 TODO_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+\[(?P<state>[ xX])\]\s?(?P<text>.*)$")
+
+WORD_RE = re.compile(r"\w+")
 
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
 _LINK_TARGET_RE = re.compile(r"\]\([^)]*\)|<[a-z]+://[^>]*>|\b[a-z]+://\S+", re.IGNORECASE)
@@ -106,6 +108,7 @@ class _FileIndex:
     markers: list[DayMarker]
     todos: list[Todo]
     tags: list[TagHit]
+    words: dict[date, int]
 
 
 def _parse(path: Path, week: IsoWeek | None, stamp: tuple[int, int], text: str) -> _FileIndex:
@@ -131,7 +134,42 @@ def _parse(path: Path, week: IsoWeek | None, stamp: tuple[int, int], text: str) 
             day = day if day is not None else day_at_line(markers, i)
             for kind, name, col in found:
                 tags.append(TagHit(path, week, i, day, kind, name, col, line))
-    return _FileIndex(path, week, stamp, lines, markers, todos, tags)
+    words: dict[date, int] = {}
+    for i, m in enumerate(markers):
+        end = markers[i + 1].line if i + 1 < len(markers) else len(lines)
+        n = sum(len(WORD_RE.findall(line)) for line in lines[m.line + 1:end])
+        if n:
+            words[m.date] = words.get(m.date, 0) + n
+    return _FileIndex(path, week, stamp, lines, markers, todos, tags, words)
+
+
+@dataclass(frozen=True)
+class YearStats:
+    year: int
+    days: int           # Tage mit Text
+    words: int
+    longest_streak: int
+
+    @property
+    def average(self) -> int:
+        return round(self.words / self.days) if self.days else 0
+
+
+def streaks(days: set[date], today: date) -> tuple[int, int]:
+    """(aktuelle Serie, längste Serie) in Tagen. Die aktuelle Serie gilt noch,
+    wenn heute noch nichts, aber gestern geschrieben wurde."""
+    longest = run = 0
+    prev = None
+    for d in sorted(days):
+        run = run + 1 if prev is not None and d - prev == timedelta(days=1) else 1
+        longest = max(longest, run)
+        prev = d
+    current = 0
+    d = today if today in days else today - timedelta(days=1)
+    while d in days:
+        current += 1
+        d -= timedelta(days=1)
+    return current, longest
 
 
 def section_text(lines: list[str], start: int, end: int) -> str:
@@ -222,6 +260,22 @@ class JournalIndex:
                 if {h.key for h in hits} >= keys:
                     out.append(self._entry(f, day, hits))
         return out
+
+    # --- Statistik ----------------------------------------------------------
+
+    def day_words(self) -> dict[date, int]:
+        """Wörter pro Tag (nur Tage mit Text), über alle Dateien."""
+        out: dict[date, int] = {}
+        for f in self._files.values():
+            for d, n in f.words.items():
+                out[d] = out.get(d, 0) + n
+        return out
+
+    def year_stats(self, year: int, words: dict[date, int] | None = None) -> YearStats:
+        words = self.day_words() if words is None else words
+        days = {d for d in words if d.year == year}
+        _, longest = streaks(days, date(year, 12, 31))
+        return YearStats(year, len(days), sum(words[d] for d in days), longest)
 
     # --- Tage --------------------------------------------------------------
 

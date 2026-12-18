@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -99,3 +99,22 @@ def test_refresh_only_changed(journal, tmp_path):
     (tmp_path / "2025" / "KW51.md").unlink()
     assert journal.refresh() is True
     assert all(t.text != "neu" for t in journal.todos())
+
+
+def test_day_words_and_stats(journal):
+    from journal.core.index import streaks
+    words = journal.day_words()
+    assert words[date(2024, 12, 18)] == len("Plätzchen mit Anna familie Geschenke kaufen x Baum".split())
+    assert words[date(2024, 12, 19)] == 1
+    assert date(2025, 12, 18) not in words            # Überschrift ohne Text
+    assert words[date(2024, 12, 30)] == 1             # liegt in 2025/KW01, zählt für 2024
+    stats = journal.year_stats(2024)
+    assert (stats.days, stats.longest_streak) == (3, 2)
+    assert stats.words == words[date(2024, 12, 18)] + 2
+
+    d = date(2026, 12, 18)
+    days = {d - timedelta(days=i) for i in (1, 2, 3, 10, 11)}
+    assert streaks(days, d) == (3, 3)                 # heute noch nicht geschrieben
+    assert streaks(days | {d}, d) == (4, 4)
+    assert streaks({d.replace(day=1)}, d) == (0, 1)
+    assert streaks(set(), d) == (0, 0)

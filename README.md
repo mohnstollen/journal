@@ -58,6 +58,7 @@ Ohne Installation, direkt aus dem Repo: `python -m journal ORDNER`.
 | An diesem Tag | Gleicher Kalendertag in allen Vorjahren, Text direkt lesbar, Klick öffnet die Woche. Datum frei wählbar oder „Tag am Cursor“. Beim Start meldet die Statusleiste, ob es Einträge gibt. Der 29. Februar erscheint nur in Schaltjahren |
 | Offene Todos | Alle `- [ ]` aus allen Wochen (auch `* [ ]`, `1. [ ]`, nicht in Codeblöcken), nach Woche gruppiert, filterbar. Haken setzen = in der Datei abhaken (`[x]`). Ist die Woche offen, passiert das im Editor und lässt sich mit Strg+Z zurücknehmen |
 | Tags & Personen | `#tags` und `@personen` im Text werden hervorgehoben und gesammelt. Groß-/Kleinschreibung zählt nicht (`@anna` = `@Anna`). Mehrere wählen (Strg+Klick) zeigt Tage, an denen *alle* vorkommen. **Strg+Klick auf einen Tag im Text** öffnet die Leiste mit diesem Tag. Keine Tags sind: Überschriften, E-Mail-Adressen, URL-Anker, reine Zahlen (`#3`), Inline-Code |
+| Kalender-Heatmap | Ein Jahr im GitHub-Stil, Farbe = Wörter pro Tag. Die vier Stufen richten sich nach deinen eigenen Tagen mit Text (Viertel), nicht nach festen Wortzahlen. Tooltip mit Datum und Wortzahl, Klick springt zum Tag. Darüber: geschriebene Tage, Wörter, Durchschnitt, längste und aktuelle Schreib-Serie. Unten im Fenster quer, in einer schmalen Seitenleiste automatisch hochkant |
 | Sicherheit | Autosave (1,5 s nach dem Tippen, beim Fensterwechsel, beim Schließen). Externe Änderungen werden erkannt: ohne eigene Änderungen wird still neu geladen, sonst erscheint eine gelbe Leiste mit „Externe Version laden“, „Meine Version speichern“ oder „Meine als Kopie sichern“. Syncthing-Konfliktdateien werden in der Statusleiste gemeldet |
 
 ## Tastenkürzel
@@ -72,6 +73,7 @@ Ohne Installation, direkt aus dem Repo: `python -m journal ORDNER`.
 | Strg+Shift+A | An diesem Tag |
 | Strg+Shift+O | Offene Todos |
 | Strg+Shift+L | Tags & Personen |
+| Strg+Shift+H | Kalender-Heatmap |
 | Strg+Klick auf `#tag`/`@person` | Alle Tage mit diesem Tag |
 | Strg+S | Speichern (passiert sonst automatisch) |
 | Strg+W | Tab schließen |
@@ -107,5 +109,5 @@ Aufbau:
 
 Umgesetzt sind alle Muss-Anforderungen sowie „Heute“, Zeitstempel, Autosave,
 Gliederung, Regex-Suche, Treffer mit Kontext, die Erkennung externer
-Änderungen und Konfliktdateien, „An diesem Tag“, offene Todos sowie
-#tags/@personen. Was noch offen ist, steht in `docs/anforderungen.md`.
+Änderungen und Konfliktdateien, „An diesem Tag“, offene Todos,
+#tags/@personen und die Kalender-Heatmap mit Schreib-Serie. Was noch offen ist, steht in `docs/anforderungen.md`.

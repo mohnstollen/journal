@@ -19,6 +19,7 @@ from ..core.store import JournalStore, read_text, write_text_atomic
 from ..core.weeks import IsoWeek, day_at_line, find_days, week_from_path
 from .dialogs import WeekDialog
 from .document import DocumentTab, SaveResult
+from .heatmap import HeatmapPanel
 from .panels import Jump, OnThisDayPanel, TagPanel, TodoPanel
 from .search_panel import WEEKDAY_DE, SearchPanel
 
@@ -80,6 +81,10 @@ class MainWindow(QMainWindow):
         for dock in (self.on_this_day_dock, self.todo_dock, self.tag_dock):
             self.tabifyDockWidget(self.search_dock, dock)
             dock.hide()
+        self.heatmap = HeatmapPanel(self.index)
+        self.heatmap.dayClicked.connect(self.open_day)
+        self.heatmap_dock = self._dock("Kalender", self.heatmap, Qt.BottomDockWidgetArea)
+        self.heatmap_dock.hide()
         self._index_timer = QTimer(self, singleShot=True, interval=800)
         self._index_timer.timeout.connect(self.refresh_index)
 
@@ -149,6 +154,8 @@ class MainWindow(QMainWindow):
                                  "Ctrl+Shift+A", "Gleicher Kalendertag in früheren Jahren")
         self.act_todos = A("Todos", lambda: self._show_dock(self.todo_dock, self.todos.filter),
                            "Ctrl+Shift+O", "Offene Todos aus allen Wochen")
+        self.act_heatmap = A("Kalender", self.show_heatmap, "Ctrl+Shift+H",
+                             "Kalender-Heatmap: Textmenge pro Tag, Klick springt hin")
         self.act_tags = A("Tags", lambda: self._show_dock(self.tag_dock, self.tag_panel.filter),
                           "Ctrl+Shift+L", "#tags und @personen (Strg+Klick auf einen Tag im Text)")
 
@@ -187,9 +194,10 @@ class MainWindow(QMainWindow):
         m.addAction(self.act_on_this_day)
         m.addAction(self.act_todos)
         m.addAction(self.act_tags)
+        m.addAction(self.act_heatmap)
         m.addSeparator()
         for dock in (self.tree_dock, self.outline_dock, self.search_dock,
-                     self.on_this_day_dock, self.todo_dock, self.tag_dock):
+                     self.on_this_day_dock, self.todo_dock, self.tag_dock, self.heatmap_dock):
             m.addAction(dock.toggleViewAction())
 
         tb = QToolBar("Werkzeuge")
@@ -199,7 +207,7 @@ class MainWindow(QMainWindow):
                   self.act_heading, self.act_bullet, self.act_numbered, self.act_task,
                   self.act_quote, self.act_code, self.act_link, self.act_rule, self.act_time,
                   None, self.act_preview, self.act_search, self.act_on_this_day, self.act_todos,
-                  self.act_tags):
+                  self.act_tags, self.act_heatmap):
             tb.addSeparator() if a is None else tb.addAction(a)
         self.addToolBar(tb)
 
@@ -394,7 +402,7 @@ class MainWindow(QMainWindow):
         self.search.store = self.store
         self.index = JournalIndex(self.store)
         self.index.refresh()
-        for panel in (self.on_this_day, self.todos, self.tag_panel):
+        for panel in (self.on_this_day, self.todos, self.tag_panel, self.heatmap):
             panel.index = self.index
         self.refresh_panels()
         self.settings.setValue("root", str(self.store.root))
@@ -458,6 +466,7 @@ class MainWindow(QMainWindow):
         self.on_this_day.refresh()
         self.todos.refresh()
         self.tag_panel.refresh()
+        self.heatmap.refresh()
 
     def _show_dock(self, dock: QDockWidget, focus=None) -> None:
         dock.show()
@@ -470,7 +479,31 @@ class MainWindow(QMainWindow):
         if entries:
             years = ", ".join(str(e.day.year) for e in entries[:5])
             self.statusBar().showMessage(
-                f"An diesem Tag: {len(entries)} Einträge aus früheren Jahren ({years}) – Strg+Shift+A", 15000)
+                f"An diesem Tag: {len(entries)} {'Eintrag' if len(entries) == 1 else 'Einträge'} "
+                f"aus früheren Jahren ({years}) – Strg+Shift+A", 15000)
+
+    def show_heatmap(self) -> None:
+        tab = self.current_tab()
+        if not self.heatmap_dock.isVisible() and tab and tab.week:
+            self.heatmap.set_year(tab.week.monday.year)
+        self._show_dock(self.heatmap_dock)
+
+    def open_day(self, day: date) -> None:
+        """Öffnet die Woche eines Tages und springt zu dessen Überschrift."""
+        week = IsoWeek.of(day)
+        if not self.store.exists(week):
+            self.statusBar().showMessage(
+                f"{week} ist noch nicht angelegt – Strg+G zum Anlegen aus dem Template", 6000)
+            return
+        tab = self.open_week(week)
+        if tab is None:
+            return
+        for m in find_days(tab.text()):
+            if m.date == day:
+                tab.editor.go_to(m.line, top=True)
+                return
+        tab.editor.go_to(0, top=True)
+        self.statusBar().showMessage(f"Keine Überschrift für den {day:%d.%m.%Y} in {week}", 5000)
 
     def jump(self, j: Jump) -> None:
         tab = self.open_path(j.path, j.week)
