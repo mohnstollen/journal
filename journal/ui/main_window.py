@@ -13,11 +13,13 @@ from PySide6.QtWidgets import (
     QMessageBox, QTabWidget, QToolBar, QTreeWidget, QTreeWidgetItem,
 )
 
+from ..core.index import JournalIndex, Todo
 from ..core.search import SearchHit
-from ..core.store import JournalStore
-from ..core.weeks import IsoWeek, find_days, week_from_path
+from ..core.store import JournalStore, read_text, write_text_atomic
+from ..core.weeks import IsoWeek, day_at_line, find_days, week_from_path
 from .dialogs import WeekDialog
 from .document import DocumentTab, SaveResult
+from .panels import Jump, OnThisDayPanel, TagPanel, TodoPanel
 from .search_panel import WEEKDAY_DE, SearchPanel
 
 WORD_RE = re.compile(r"\w+", re.UNICODE)
@@ -59,6 +61,28 @@ class MainWindow(QMainWindow):
         self.search_dock = self._dock("Suche", self.search, Qt.RightDockWidgetArea)
         self.search_dock.hide()
 
+        # Index für Todos, Tags, An diesem Tag
+        self.index = JournalIndex(self.store)
+        self.index.refresh()
+        self.on_this_day = OnThisDayPanel(self.index)
+        self.on_this_day.jumpRequested.connect(self.jump)
+        self.on_this_day.cursorDayRequested.connect(self._on_this_day_from_cursor)
+        self.on_this_day_dock = self._dock("An diesem Tag", self.on_this_day, Qt.RightDockWidgetArea)
+        self.todos = TodoPanel(self.index)
+        self.todos.jumpRequested.connect(self.jump)
+        self.todos.todoChecked.connect(self.complete_todo)
+        self.todo_dock = self._dock("Offene Todos", self.todos, Qt.RightDockWidgetArea)
+        self.todos.countChanged.connect(
+            lambda n: self.todo_dock.setWindowTitle(f"Offene Todos ({n})" if n else "Offene Todos"))
+        self.tag_panel = TagPanel(self.index)
+        self.tag_panel.jumpRequested.connect(self.jump)
+        self.tag_dock = self._dock("Tags und Personen", self.tag_panel, Qt.RightDockWidgetArea)
+        for dock in (self.on_this_day_dock, self.todo_dock, self.tag_dock):
+            self.tabifyDockWidget(self.search_dock, dock)
+            dock.hide()
+        self._index_timer = QTimer(self, singleShot=True, interval=800)
+        self._index_timer.timeout.connect(self.refresh_index)
+
         # Statusleiste
         self.words_label = QLabel()
         self.conflict_label = QLabel()
@@ -77,7 +101,9 @@ class MainWindow(QMainWindow):
 
         self._build_actions()
         self.refresh_tree()
+        self.refresh_panels()
         self._restore_state()
+        self._announce_on_this_day()
         QApplication.instance().applicationStateChanged.connect(self._app_state_changed)
 
     # --- Aufbau ------------------------------------------------------------
@@ -119,6 +145,12 @@ class MainWindow(QMainWindow):
         self.act_preview.setChecked(self.preview_on)
         self.act_search = A("Suchen …", self.show_search, "Ctrl+Shift+F", "Volltextsuche")
         self.act_refresh = A("Neu einlesen", self.refresh_tree, "F5")
+        self.act_on_this_day = A("An diesem Tag", lambda: self._show_dock(self.on_this_day_dock),
+                                 "Ctrl+Shift+A", "Gleicher Kalendertag in früheren Jahren")
+        self.act_todos = A("Todos", lambda: self._show_dock(self.todo_dock, self.todos.filter),
+                           "Ctrl+Shift+O", "Offene Todos aus allen Wochen")
+        self.act_tags = A("Tags", lambda: self._show_dock(self.tag_dock, self.tag_panel.filter),
+                          "Ctrl+Shift+L", "#tags und @personen (Strg+Klick auf einen Tag im Text)")
 
         self.act_bold = A("F", lambda: ed("wrap", "**"), "Ctrl+B", "Fett")
         self.act_italic = A("K", lambda: ed("wrap", "*"), "Ctrl+I", "Kursiv")
@@ -152,8 +184,12 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&Ansicht")
         m.addAction(self.act_preview)
         m.addAction(self.act_search)
+        m.addAction(self.act_on_this_day)
+        m.addAction(self.act_todos)
+        m.addAction(self.act_tags)
         m.addSeparator()
-        for dock in (self.tree_dock, self.outline_dock, self.search_dock):
+        for dock in (self.tree_dock, self.outline_dock, self.search_dock,
+                     self.on_this_day_dock, self.todo_dock, self.tag_dock):
             m.addAction(dock.toggleViewAction())
 
         tb = QToolBar("Werkzeuge")
@@ -162,7 +198,8 @@ class MainWindow(QMainWindow):
         for a in (self.act_today, self.act_week, None, self.act_bold, self.act_italic,
                   self.act_heading, self.act_bullet, self.act_numbered, self.act_task,
                   self.act_quote, self.act_code, self.act_link, self.act_rule, self.act_time,
-                  None, self.act_preview, self.act_search):
+                  None, self.act_preview, self.act_search, self.act_on_this_day, self.act_todos,
+                  self.act_tags):
             tb.addSeparator() if a is None else tb.addAction(a)
         self.addToolBar(tb)
 
@@ -200,6 +237,8 @@ class MainWindow(QMainWindow):
             self.tree.topLevelItem(0).setExpanded(True)
         self._watch_dirs()
         self._update_conflicts()
+        if hasattr(self, "_index_timer"):
+            self._index_timer.start()
 
     def _watch_dirs(self) -> None:
         dirs = [str(self.store.root)] + [str(p) for p in self.store.root.iterdir()
@@ -242,6 +281,8 @@ class MainWindow(QMainWindow):
         tab.modifiedChanged.connect(lambda _m, t=tab: self._update_tab_title(t))
         tab.message.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
         tab.editor.textChanged.connect(self._on_edit)
+        tab.editor.tagActivated.connect(self.show_tag)
+        tab.saved.connect(lambda _p: self._index_timer.start())
         idx = self.tabs.addTab(tab, tab.title)
         self.tabs.setTabToolTip(idx, str(path))
         self.tabs.setCurrentIndex(idx)
@@ -351,6 +392,11 @@ class MainWindow(QMainWindow):
         self.watcher.removePaths(self.watcher.directories())
         self.store = JournalStore(Path(d))
         self.search.store = self.store
+        self.index = JournalIndex(self.store)
+        self.index.refresh()
+        for panel in (self.on_this_day, self.todos, self.tag_panel):
+            panel.index = self.index
+        self.refresh_panels()
         self.settings.setValue("root", str(self.store.root))
         self.setWindowTitle(f"Journal – {self.store.root}")
         self.tree.clear()
@@ -399,7 +445,96 @@ class MainWindow(QMainWindow):
             for tab in self.all_tabs():
                 if str(tab.path) == path:
                     tab.check_external()
+            self._index_timer.start()
         QTimer.singleShot(250, check)
+
+    # --- Index: Todos, Tags, An diesem Tag ----------------------------------
+
+    def refresh_index(self) -> None:
+        if self.index.refresh():
+            self.refresh_panels()
+
+    def refresh_panels(self) -> None:
+        self.on_this_day.refresh()
+        self.todos.refresh()
+        self.tag_panel.refresh()
+
+    def _show_dock(self, dock: QDockWidget, focus=None) -> None:
+        dock.show()
+        dock.raise_()
+        if focus is not None:
+            focus.setFocus()
+
+    def _announce_on_this_day(self) -> None:
+        entries = self.index.on_this_day(date.today())
+        if entries:
+            years = ", ".join(str(e.day.year) for e in entries[:5])
+            self.statusBar().showMessage(
+                f"An diesem Tag: {len(entries)} Einträge aus früheren Jahren ({years}) – Strg+Shift+A", 15000)
+
+    def jump(self, j: Jump) -> None:
+        tab = self.open_path(j.path, j.week)
+        tab.editor.go_to(j.line, j.column, j.length, top=j.top)
+
+    def show_tag(self, kind: str, name: str) -> None:
+        self.index.refresh()
+        self.tag_panel.refresh()
+        self._show_dock(self.tag_dock)
+        if not self.tag_panel.select(kind, name):
+            self.statusBar().showMessage(f"{kind}{name} ist noch nicht gespeichert", 4000)
+
+    def _on_this_day_from_cursor(self) -> None:
+        tab = self.current_tab()
+        if tab is None:
+            return
+        day = day_at_line(find_days(tab.text()), tab.editor.textCursor().blockNumber())
+        if day:
+            self.on_this_day.set_date(day)
+        else:
+            self.statusBar().showMessage("Der Cursor steht unter keinem Tag", 4000)
+
+    def complete_todo(self, todo: Todo) -> None:
+        """Hakt ein Todo in der Datei ab ([ ] -> [x]). Ist die Datei offen,
+        geschieht das im Editor (rückgängig mit Strg+Z), sonst direkt in der Datei."""
+        def locate(lines: list[str]) -> int | None:
+            if todo.line < len(lines) and lines[todo.line] == todo.line_text:
+                return todo.line
+            same = [i for i, line in enumerate(lines) if line == todo.line_text]
+            return same[0] if len(same) == 1 else None
+
+        def mark(line: str) -> str:
+            c = todo.column
+            return line[:c] + "[x]" + line[c + 3:]
+
+        tab = next((t for t in self.all_tabs() if t.path == todo.path.resolve()), None)
+        done = False
+        if tab is not None:
+            n = locate(tab.text().split("\n"))
+            if n is not None:
+                tab.editor.go_to(n, todo.column + 1, 1)
+                tab.editor.textCursor().insertText("x")
+                done = True
+                if tab.save() == SaveResult.CONFLICT:
+                    self.statusBar().showMessage(
+                        f"Im Editor abgehakt, aber {tab.title} wurde extern geändert – siehe gelbe Leiste", 8000)
+                    return
+        else:
+            try:
+                text = read_text(todo.path).replace("\r\n", "\n")
+                lines = text.split("\n")
+                n = locate(lines)
+                if n is not None:
+                    lines[n] = mark(lines[n])
+                    write_text_atomic(todo.path, "\n".join(lines))
+                    done = True
+            except OSError as e:
+                self.statusBar().showMessage(f"Konnte Todo nicht abhaken: {e}", 6000)
+        if done:
+            self.statusBar().showMessage(f"✔ Erledigt: {todo.text}", 5000)
+        else:
+            self.statusBar().showMessage("Todo hat sich inzwischen geändert – Liste aktualisiert", 5000)
+        self.index.refresh()
+        self.refresh_panels()
 
     def _app_state_changed(self, state) -> None:
         if state == Qt.ApplicationActive:

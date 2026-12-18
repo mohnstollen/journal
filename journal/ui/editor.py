@@ -5,13 +5,14 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFont, QFontDatabase, QKeyEvent, QKeySequence, QSyntaxHighlighter, QTextCharFormat,
     QTextCursor, QTextDocument,
 )
 from PySide6.QtWidgets import QPlainTextEdit
 
+from ..core.index import find_tags
 from ..core.weeks import DAY_HEADING_RE
 
 LIST_PREFIX_RE = re.compile(
@@ -66,7 +67,6 @@ class MarkdownHighlighter(QSyntaxHighlighter):
             (re.compile(r"`[^`]+`"), self.code),
             (re.compile(r"\[[^\]]*\]\([^)]*\)|<https?://[^>]+>|https?://\S+"), self.link),
             (re.compile(r"\[\[[^\]]+\]\]"), self.link),
-            (re.compile(r"(?<![\w#])[#@][\wäöüÄÖÜß][\w\-äöüÄÖÜß]*"), self.tag),
         ]
 
     def _fmt(self, text: str, start: int, length: int, fmt: QTextCharFormat) -> None:
@@ -105,9 +105,13 @@ class MarkdownHighlighter(QSyntaxHighlighter):
         for pattern, fmt in self.inline_rules:
             for m in pattern.finditer(text):
                 self._fmt(text, m.start(), m.end() - m.start(), fmt)
+        for _kind, name, col in find_tags(text):
+            self._fmt(text, col, len(name) + 1, self.tag)
 
 
 class MarkdownEditor(QPlainTextEdit):
+    tagActivated = Signal(str, str)   # Strg+Klick auf #tag / @person: (art, name)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
@@ -289,6 +293,25 @@ class MarkdownEditor(QPlainTextEdit):
                     e.ignore()
                     return True
         return super().event(e)
+
+    def tag_at(self, cursor: QTextCursor) -> tuple[str, str] | None:
+        text = cursor.block().text()
+        # Qt-Position (UTF-16) in Python-Index umrechnen
+        target, idx = cursor.positionInBlock(), 0
+        while idx < len(text) and u16(text[:idx]) < target:
+            idx += 1
+        for kind, name, col in find_tags(text):
+            if col <= idx <= col + len(name) + 1:
+                return kind, name
+        return None
+
+    def mouseReleaseEvent(self, e) -> None:  # noqa: N802
+        if e.button() == Qt.LeftButton and e.modifiers() & Qt.ControlModifier:
+            tag = self.tag_at(self.cursorForPosition(e.position().toPoint()))
+            if tag:
+                self.tagActivated.emit(*tag)
+                return
+        super().mouseReleaseEvent(e)
 
     # --- Listen beim Enter fortsetzen -------------------------------------
 

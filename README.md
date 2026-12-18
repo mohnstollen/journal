@@ -55,6 +55,9 @@ Ohne Installation, direkt aus dem Repo: `python -m journal ORDNER`.
 | Rückschau | Beliebige KW eines Jahres öffnen (Zahlen oder Kalender), vor/zurück wochenweise |
 | Template | Woche aus Template anlegen (Montag–Sonntag mit Datum), vorhandene Dateien werden nie überschrieben |
 | Heute | Aktuelle Woche öffnen bzw. anlegen, Cursor ans Ende des heutigen Tages. Fehlt die Tagesüberschrift, wird sie an der richtigen Stelle eingefügt |
+| An diesem Tag | Gleicher Kalendertag in allen Vorjahren, Text direkt lesbar, Klick öffnet die Woche. Datum frei wählbar oder „Tag am Cursor“. Beim Start meldet die Statusleiste, ob es Einträge gibt. Der 29. Februar erscheint nur in Schaltjahren |
+| Offene Todos | Alle `- [ ]` aus allen Wochen (auch `* [ ]`, `1. [ ]`, nicht in Codeblöcken), nach Woche gruppiert, filterbar. Haken setzen = in der Datei abhaken (`[x]`). Ist die Woche offen, passiert das im Editor und lässt sich mit Strg+Z zurücknehmen |
+| Tags & Personen | `#tags` und `@personen` im Text werden hervorgehoben und gesammelt. Groß-/Kleinschreibung zählt nicht (`@anna` = `@Anna`). Mehrere wählen (Strg+Klick) zeigt Tage, an denen *alle* vorkommen. **Strg+Klick auf einen Tag im Text** öffnet die Leiste mit diesem Tag. Keine Tags sind: Überschriften, E-Mail-Adressen, URL-Anker, reine Zahlen (`#3`), Inline-Code |
 | Sicherheit | Autosave (1,5 s nach dem Tippen, beim Fensterwechsel, beim Schließen). Externe Änderungen werden erkannt: ohne eigene Änderungen wird still neu geladen, sonst erscheint eine gelbe Leiste mit „Externe Version laden“, „Meine Version speichern“ oder „Meine als Kopie sichern“. Syncthing-Konfliktdateien werden in der Statusleiste gemeldet |
 
 ## Tastenkürzel
@@ -66,6 +69,10 @@ Ohne Installation, direkt aus dem Repo: `python -m journal ORDNER`.
 | Alt+← / Alt+→ | Vorige / nächste Woche |
 | Strg+E | Vorschau ein/aus |
 | Strg+Shift+F | Suche |
+| Strg+Shift+A | An diesem Tag |
+| Strg+Shift+O | Offene Todos |
+| Strg+Shift+L | Tags & Personen |
+| Strg+Klick auf `#tag`/`@person` | Alle Tage mit diesem Tag |
 | Strg+S | Speichern (passiert sonst automatisch) |
 | Strg+W | Tab schließen |
 | Strg+Shift+T | Zeitstempel `21:14 – ` |
@@ -90,7 +97,8 @@ QT_QPA_PLATFORM=offscreen .venv/bin/pytest
 Aufbau:
 
 - `journal/core/`: ohne Qt. ISO-Wochen, Tagesüberschriften, Template (`weeks.py`),
-  Dateiablage (`store.py`), Volltextsuche (`search.py`). Ließe sich auch für eine
+  Dateiablage (`store.py`), Volltextsuche (`search.py`), Index für Todos, Tags und
+  „An diesem Tag“ (`index.py`, liest nur geänderte Dateien neu). Ließe sich auch für eine
   spätere Web-Variante wiederverwenden.
 - `journal/ui/`: PySide6-Oberfläche (Hauptfenster, Tab mit Editor/Vorschau,
   Dialoge, Suchpanel).
@@ -98,7 +106,6 @@ Aufbau:
 ## Stand
 
 Umgesetzt sind alle Muss-Anforderungen sowie „Heute“, Zeitstempel, Autosave,
-Gliederung, Regex-Suche, Treffer mit Kontext und die Erkennung externer
-Änderungen und Konfliktdateien. Offen sind die übrigen Kann-Ideen, z. B.
-„An diesem Tag“, Heatmap, #tags/@personen-Filter, offene Todos, Fokusmodus,
-Rechtschreibprüfung, Git im Hintergrund und der PDF-Export.
+Gliederung, Regex-Suche, Treffer mit Kontext, die Erkennung externer
+Änderungen und Konfliktdateien, „An diesem Tag“, offene Todos sowie
+#tags/@personen. Was noch offen ist, steht in `docs/anforderungen.md`.

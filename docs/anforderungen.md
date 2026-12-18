@@ -55,16 +55,16 @@ Stand: 18.12.2026
 - [ ] **Deutsche Rechtschreibprüfung** (hunspell)
 
 ### Rückschau, erweitert
-- [ ] **„An diesem Tag“**: gleicher Kalendertag in den Vorjahren
+- [x] **„An diesem Tag“**: gleicher Kalendertag in den Vorjahren
 - [ ] **Kalender-Heatmap** (GitHub-Stil): Farbe = Textmenge pro Tag, Klick springt zum Eintrag
 - [ ] **Zufälliger Eintrag** zum Stöbern
 - [ ] **Nur-Lesen-Modus** für alte Wochen
 
 ### Ordnen ohne Aufwand
-- [ ] **#tags** und **@personen** im Text, Seitenleiste mit Filter
+- [x] **#tags** und **@personen** im Text, Seitenleiste mit Filter
 - [x] **Gliederung** der offenen Datei (Tage als Sprungmarken)
 - [ ] **Interne Links** `[[2025/KW12]]` und **Backlinks**
-- [ ] **Offene Todos** (`- [ ]`) aus allen Wochen gesammelt anzeigen
+- [x] **Offene Todos** (`- [ ]`) aus allen Wochen gesammelt anzeigen
 
 ### Suche, erweitert
 - [ ] Filter nach **Zeitraum** und **Tag**
