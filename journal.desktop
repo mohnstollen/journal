@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Journal
+Comment=Wochen-Tagebuch in Markdown
+Exec=journal
+Icon=accessories-text-editor
+Terminal=false
+Categories=Office;Utility;TextEditor;
+MimeType=text/markdown;

@@ -1,0 +1,456 @@
+"""Hauptfenster: Baum links, Tabs in der Mitte, Suche/Gliederung als Seitenleisten."""
+
+from __future__ import annotations
+
+import re
+from datetime import date
+from pathlib import Path
+
+from PySide6.QtCore import QFileSystemWatcher, QSettings, Qt, QTimer
+from PySide6.QtGui import QAction, QCloseEvent, QFont, QKeySequence
+from PySide6.QtWidgets import (
+    QApplication, QDockWidget, QFileDialog, QLabel, QListWidget, QListWidgetItem, QMainWindow,
+    QMessageBox, QTabWidget, QToolBar, QTreeWidget, QTreeWidgetItem,
+)
+
+from ..core.search import SearchHit
+from ..core.store import JournalStore
+from ..core.weeks import IsoWeek, find_days, week_from_path
+from .dialogs import WeekDialog
+from .document import DocumentTab, SaveResult
+from .search_panel import WEEKDAY_DE, SearchPanel
+
+WORD_RE = re.compile(r"\w+", re.UNICODE)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, root: Path, settings: QSettings | None = None):
+        super().__init__()
+        self.settings = settings or QSettings()
+        self.store = JournalStore(root)
+        self.preview_on = self.settings.value("preview", False, type=bool)
+        self.setWindowTitle(f"Journal – {self.store.root}")
+        self.resize(1200, 800)
+
+        # Tabs
+        self.tabs = QTabWidget()
+        self.tabs.setTabsClosable(True)
+        self.tabs.setMovable(True)
+        self.tabs.setDocumentMode(True)
+        self.tabs.tabCloseRequested.connect(self.close_tab)
+        self.tabs.currentChanged.connect(self._current_changed)
+        self.setCentralWidget(self.tabs)
+
+        # Baum
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.itemActivated.connect(self._tree_activated)
+        self.tree.itemClicked.connect(self._tree_activated)
+        self.tree_dock = self._dock("Wochen", self.tree, Qt.LeftDockWidgetArea)
+
+        # Gliederung
+        self.outline = QListWidget()
+        self.outline.itemClicked.connect(self._outline_clicked)
+        self.outline_dock = self._dock("Gliederung", self.outline, Qt.LeftDockWidgetArea)
+
+        # Suche
+        self.search = SearchPanel(self.store)
+        self.search.hitActivated.connect(self.open_hit)
+        self.search_dock = self._dock("Suche", self.search, Qt.RightDockWidgetArea)
+        self.search_dock.hide()
+
+        # Statusleiste
+        self.words_label = QLabel()
+        self.conflict_label = QLabel()
+        self.conflict_label.setStyleSheet("color: #b00020;")
+        self.statusBar().addPermanentWidget(self.conflict_label)
+        self.statusBar().addPermanentWidget(self.words_label)
+
+        # Dateien beobachten (Syncthing, FeatherPad …)
+        self.watcher = QFileSystemWatcher(self)
+        self.watcher.fileChanged.connect(self._file_changed)
+        self.watcher.directoryChanged.connect(lambda _: self._tree_timer.start())
+        self._tree_timer = QTimer(self, singleShot=True, interval=500)
+        self._tree_timer.timeout.connect(self.refresh_tree)
+        self._outline_timer = QTimer(self, singleShot=True, interval=400)
+        self._outline_timer.timeout.connect(self.refresh_outline)
+
+        self._build_actions()
+        self.refresh_tree()
+        self._restore_state()
+        QApplication.instance().applicationStateChanged.connect(self._app_state_changed)
+
+    # --- Aufbau ------------------------------------------------------------
+
+    def _dock(self, title: str, widget, area) -> QDockWidget:
+        dock = QDockWidget(title, self)
+        dock.setObjectName(title)
+        dock.setWidget(widget)
+        self.addDockWidget(area, dock)
+        return dock
+
+    def _action(self, text: str, slot, shortcut=None, tip: str | None = None,
+                checkable: bool = False) -> QAction:
+        a = QAction(text, self)
+        if shortcut:
+            a.setShortcut(QKeySequence(shortcut))
+            a.setShortcutContext(Qt.WindowShortcut)
+        if tip:
+            a.setToolTip(f"{tip} ({a.shortcut().toString(QKeySequence.NativeText)})" if shortcut else tip)
+        a.setCheckable(checkable)
+        a.triggered.connect(slot)
+        self.addAction(a)
+        return a
+
+    def _build_actions(self) -> None:
+        ed = self._editor_call
+        A = self._action
+        self.act_today = A("Heute", self.open_today, "Ctrl+T", "Aktuelle Woche öffnen, Cursor zu heute")
+        self.act_week = A("Woche öffnen …", self.open_week_dialog, "Ctrl+G",
+                          "Beliebige KW öffnen oder aus Template anlegen")
+        self.act_prev = A("Vorige Woche", lambda: self.step_week(-1), "Alt+Left")
+        self.act_next = A("Nächste Woche", lambda: self.step_week(1), "Alt+Right")
+        self.act_save = A("Speichern", self.save_current, QKeySequence.Save)
+        self.act_close = A("Tab schließen", lambda: self.close_tab(self.tabs.currentIndex()), "Ctrl+W")
+        self.act_root = A("Journal-Ordner wählen …", self.choose_root)
+        self.act_quit = A("Beenden", self.close, QKeySequence.Quit)
+        self.act_preview = A("Vorschau", self.toggle_preview, "Ctrl+E",
+                             "Splitscreen Markdown | Vorschau", checkable=True)
+        self.act_preview.setChecked(self.preview_on)
+        self.act_search = A("Suchen …", self.show_search, "Ctrl+Shift+F", "Volltextsuche")
+        self.act_refresh = A("Neu einlesen", self.refresh_tree, "F5")
+
+        self.act_bold = A("F", lambda: ed("wrap", "**"), "Ctrl+B", "Fett")
+        self.act_italic = A("K", lambda: ed("wrap", "*"), "Ctrl+I", "Kursiv")
+        self.act_heading = A("H", lambda: ed("cycle_heading"), "Ctrl+H", "Überschrift (# → ## → ### → keine)")
+        self.act_bullet = A("•", lambda: ed("toggle_line_prefix", "- "), "Ctrl+Shift+8", "Aufzählung")
+        self.act_numbered = A("1.", lambda: ed("toggle_line_prefix", "", True), "Ctrl+Shift+7", "Nummerierte Liste")
+        self.act_task = A("☐", lambda: ed("toggle_line_prefix", "- [ ] "), "Ctrl+Shift+C", "Checkbox")
+        self.act_quote = A("❝", lambda: ed("toggle_line_prefix", "> "), "Ctrl+Shift+Q", "Zitat")
+        self.act_code = A("</>", lambda: ed("insert_code"), "Ctrl+Shift+K", "Code")
+        self.act_link = A("🔗", lambda: ed("insert_link"), "Ctrl+K", "Link")
+        self.act_rule = A("—", lambda: ed("insert_rule"), "Ctrl+Shift+-", "Trennlinie")
+        self.act_time = A("🕑", lambda: ed("insert_timestamp"), "Ctrl+Shift+T", "Zeitstempel einfügen")
+
+        bold_font = QFont()
+        bold_font.setBold(True)
+        self.act_bold.setFont(bold_font)
+        italic_font = QFont()
+        italic_font.setItalic(True)
+        self.act_italic.setFont(italic_font)
+
+        mb = self.menuBar()
+        m = mb.addMenu("&Datei")
+        for a in (self.act_today, self.act_week, self.act_prev, self.act_next, None,
+                  self.act_save, self.act_close, None, self.act_root, self.act_refresh, None, self.act_quit):
+            m.addSeparator() if a is None else m.addAction(a)
+        m = mb.addMenu("&Format")
+        for a in (self.act_bold, self.act_italic, self.act_heading, None, self.act_bullet,
+                  self.act_numbered, self.act_task, self.act_quote, None, self.act_code,
+                  self.act_link, self.act_rule, None, self.act_time):
+            m.addSeparator() if a is None else m.addAction(a)
+        m = mb.addMenu("&Ansicht")
+        m.addAction(self.act_preview)
+        m.addAction(self.act_search)
+        m.addSeparator()
+        for dock in (self.tree_dock, self.outline_dock, self.search_dock):
+            m.addAction(dock.toggleViewAction())
+
+        tb = QToolBar("Werkzeuge")
+        tb.setObjectName("Werkzeuge")
+        tb.setMovable(False)
+        for a in (self.act_today, self.act_week, None, self.act_bold, self.act_italic,
+                  self.act_heading, self.act_bullet, self.act_numbered, self.act_task,
+                  self.act_quote, self.act_code, self.act_link, self.act_rule, self.act_time,
+                  None, self.act_preview, self.act_search):
+            tb.addSeparator() if a is None else tb.addAction(a)
+        self.addToolBar(tb)
+
+    def _editor_call(self, method: str, *args) -> None:
+        tab = self.current_tab()
+        if tab is not None:
+            getattr(tab.editor, method)(*args)
+            tab.editor.setFocus()
+
+    # --- Baum --------------------------------------------------------------
+
+    def refresh_tree(self) -> None:
+        open_years = {self.tree.topLevelItem(i).data(0, Qt.UserRole)
+                      for i in range(self.tree.topLevelItemCount())
+                      if self.tree.topLevelItem(i).isExpanded()}
+        first_fill = self.tree.topLevelItemCount() == 0
+        self.tree.clear()
+        today = IsoWeek.today()
+        bold = QFont()
+        bold.setBold(True)
+        for year, files in self.store.years().items():
+            yitem = QTreeWidgetItem([f"{year}   ({len(files)})"])
+            yitem.setData(0, Qt.UserRole, year)
+            self.tree.addTopLevelItem(yitem)
+            for wf in reversed(files):
+                w = wf.week
+                item = QTreeWidgetItem(yitem, [f"{w.label}   {w.monday:%d.%m.} – {w.sunday:%d.%m.}"])
+                item.setData(0, Qt.UserRole, wf.week)
+                item.setToolTip(0, str(wf.path))
+                if w == today:
+                    item.setFont(0, bold)
+            if year in open_years or (first_fill and year == today.year):
+                yitem.setExpanded(True)
+        if first_fill and self.tree.topLevelItemCount() and not open_years:
+            self.tree.topLevelItem(0).setExpanded(True)
+        self._watch_dirs()
+        self._update_conflicts()
+
+    def _watch_dirs(self) -> None:
+        dirs = [str(self.store.root)] + [str(p) for p in self.store.root.iterdir()
+                                         if p.is_dir() and p.name.isdigit()] if self.store.root.is_dir() else []
+        current = set(self.watcher.directories())
+        new = [d for d in dirs if d not in current]
+        if new:
+            self.watcher.addPaths(new)
+
+    def _update_conflicts(self) -> None:
+        conflicts = self.store.conflict_files()
+        if conflicts:
+            self.conflict_label.setText(f"⚠ {len(conflicts)} Sync-Konflikt(e)")
+            self.conflict_label.setToolTip("\n".join(str(p.relative_to(self.store.root)) for p in conflicts))
+        else:
+            self.conflict_label.setText("")
+
+    def _tree_activated(self, item: QTreeWidgetItem) -> None:
+        data = item.data(0, Qt.UserRole)
+        if isinstance(data, IsoWeek):
+            self.open_week(data)
+
+    # --- Tabs --------------------------------------------------------------
+
+    def current_tab(self) -> DocumentTab | None:
+        w = self.tabs.currentWidget()
+        return w if isinstance(w, DocumentTab) else None
+
+    def all_tabs(self) -> list[DocumentTab]:
+        return [self.tabs.widget(i) for i in range(self.tabs.count())]
+
+    def open_path(self, path: Path, week: IsoWeek | None = None) -> DocumentTab:
+        path = path.resolve()
+        for i, tab in enumerate(self.all_tabs()):
+            if tab.path == path:
+                self.tabs.setCurrentIndex(i)
+                return tab
+        tab = DocumentTab(path, week or week_from_path(path))
+        tab.set_preview_visible(self.preview_on)
+        tab.modifiedChanged.connect(lambda _m, t=tab: self._update_tab_title(t))
+        tab.message.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
+        tab.editor.textChanged.connect(self._on_edit)
+        idx = self.tabs.addTab(tab, tab.title)
+        self.tabs.setTabToolTip(idx, str(path))
+        self.tabs.setCurrentIndex(idx)
+        if path.exists():
+            self.watcher.addPath(str(path))
+        return tab
+
+    def open_week(self, week: IsoWeek, create: bool = False) -> DocumentTab | None:
+        if not self.store.exists(week):
+            if not create:
+                self.statusBar().showMessage(
+                    f"{week} ist noch nicht angelegt – Strg+G zum Anlegen aus dem Template", 6000)
+                return None
+            self.store.create_week(week)
+            self.refresh_tree()
+        return self.open_path(self.store.path_for(week), week)
+
+    def _update_tab_title(self, tab: DocumentTab) -> None:
+        idx = self.tabs.indexOf(tab)
+        if idx >= 0:
+            self.tabs.setTabText(idx, tab.title + (" •" if tab.modified else ""))
+
+    def close_tab(self, index: int) -> None:
+        tab = self.tabs.widget(index)
+        if not isinstance(tab, DocumentTab):
+            return
+        if tab.save() == SaveResult.CONFLICT or (tab.modified and tab.save() != SaveResult.SAVED):
+            r = QMessageBox.warning(
+                self, "Nicht gespeichert",
+                f"{tab.title} konnte nicht gespeichert werden (externe Änderung oder Fehler).\n"
+                "Trotzdem schließen und eigene Änderungen verwerfen?",
+                QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel)
+            if r != QMessageBox.Discard:
+                return
+        self.watcher.removePath(str(tab.path))
+        self.tabs.removeTab(index)
+        tab.deleteLater()
+
+    def save_current(self) -> None:
+        tab = self.current_tab()
+        if tab is None:
+            return
+        result = tab.save()
+        if result == SaveResult.SAVED:
+            self.statusBar().showMessage(f"{tab.title} gespeichert", 3000)
+            self._tree_timer.start()
+
+    def _current_changed(self, _index: int) -> None:
+        self.refresh_outline()
+        self._update_words()
+        tab = self.current_tab()
+        if tab and tab.week:
+            self._select_in_tree(tab.week)
+
+    def _select_in_tree(self, week: IsoWeek) -> None:
+        for i in range(self.tree.topLevelItemCount()):
+            y = self.tree.topLevelItem(i)
+            for j in range(y.childCount()):
+                if y.child(j).data(0, Qt.UserRole) == week:
+                    self.tree.setCurrentItem(y.child(j))
+                    return
+
+    # --- Aktionen ----------------------------------------------------------
+
+    def open_today(self) -> None:
+        today = date.today()
+        tab = self.open_week(IsoWeek.of(today), create=True)
+        if tab:
+            tab.go_to_day(today)
+
+    def open_week_dialog(self) -> None:
+        tab = self.current_tab()
+        dlg = WeekDialog(self.store, tab.week if tab and tab.week else None, self)
+        if dlg.exec():
+            self.open_week(dlg.week, create=dlg.create)
+
+    def step_week(self, delta: int) -> None:
+        tab = self.current_tab()
+        base = tab.week if tab and tab.week else IsoWeek.today()
+        target = base.next() if delta > 0 else base.previous()
+        self.open_week(target)
+
+    def toggle_preview(self) -> None:
+        self.preview_on = self.act_preview.isChecked()
+        for tab in self.all_tabs():
+            tab.set_preview_visible(self.preview_on)
+
+    def show_search(self) -> None:
+        self.search_dock.show()
+        self.search_dock.raise_()
+        tab = self.current_tab()
+        sel = tab.editor.textCursor().selectedText() if tab else ""
+        self.search.focus(sel if sel and "\u2029" not in sel else "")
+
+    def open_hit(self, hit: SearchHit) -> None:
+        tab = self.open_path(hit.path, hit.week)
+        tab.editor.go_to(hit.line, hit.column, hit.length)
+
+    def choose_root(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Journal-Ordner wählen", str(self.store.root))
+        if not d:
+            return
+        if not self.save_all(ask=True):
+            return
+        for i in reversed(range(self.tabs.count())):
+            self.close_tab(i)
+        self.watcher.removePaths(self.watcher.directories())
+        self.store = JournalStore(Path(d))
+        self.search.store = self.store
+        self.settings.setValue("root", str(self.store.root))
+        self.setWindowTitle(f"Journal – {self.store.root}")
+        self.tree.clear()
+        self.refresh_tree()
+
+    # --- Gliederung & Statistik --------------------------------------------
+
+    def _on_edit(self) -> None:
+        self._outline_timer.start()
+
+    def refresh_outline(self) -> None:
+        self.outline.clear()
+        self._update_words()
+        tab = self.current_tab()
+        if tab is None:
+            return
+        today = date.today()
+        for m in find_days(tab.text()):
+            d = m.date
+            item = QListWidgetItem(f"{WEEKDAY_DE[d.weekday()]}  {d:%d.%m.%Y}")
+            item.setData(Qt.UserRole, m.line)
+            item.setToolTip(m.text)
+            if d == today:
+                f = item.font()
+                f.setBold(True)
+                item.setFont(f)
+            self.outline.addItem(item)
+
+    def _outline_clicked(self, item: QListWidgetItem) -> None:
+        tab = self.current_tab()
+        if tab:
+            tab.editor.go_to(item.data(Qt.UserRole), top=True)
+
+    def _update_words(self) -> None:
+        tab = self.current_tab()
+        self.words_label.setText(f"{len(WORD_RE.findall(tab.text()))} Wörter" if tab else "")
+
+    # --- Externe Änderungen ------------------------------------------------
+
+    def _file_changed(self, path: str) -> None:
+        # Bei atomarem Ersetzen (Syncthing, viele Editoren) fällt die Datei aus
+        # der Beobachtung – kurz warten und neu hinzufügen.
+        def check():
+            if Path(path).exists() and path not in self.watcher.files():
+                self.watcher.addPath(path)
+            for tab in self.all_tabs():
+                if str(tab.path) == path:
+                    tab.check_external()
+        QTimer.singleShot(250, check)
+
+    def _app_state_changed(self, state) -> None:
+        if state == Qt.ApplicationActive:
+            for tab in self.all_tabs():
+                tab.check_external()
+            self._tree_timer.start()
+        else:
+            for tab in self.all_tabs():
+                tab.autosave()
+
+    # --- Speichern & Zustand -----------------------------------------------
+
+    def save_all(self, ask: bool = False) -> bool:
+        problems = [t for t in self.all_tabs() if t.save() in (SaveResult.CONFLICT, SaveResult.ERROR)]
+        if not problems:
+            return True
+        if not ask:
+            return False
+        names = ", ".join(t.title for t in problems)
+        r = QMessageBox.warning(
+            self, "Nicht gespeichert",
+            f"Folgende Wochen konnten nicht gespeichert werden: {names}\n"
+            "(externe Änderung oder Schreibfehler – siehe gelbe Leiste im Tab).\n\n"
+            "Trotzdem fortfahren und diese Änderungen verwerfen?",
+            QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Cancel)
+        return r == QMessageBox.Discard
+
+    def _restore_state(self) -> None:
+        geo = self.settings.value("geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
+        state = self.settings.value("windowState")
+        if state is not None:
+            self.restoreState(state)
+        if self.settings.value("root") == str(self.store.root):
+            for p in self.settings.value("openFiles", [], type=list) or []:
+                if Path(p).exists():
+                    self.open_path(Path(p))
+            idx = self.settings.value("currentTab", 0, type=int)
+            if 0 <= idx < self.tabs.count():
+                self.tabs.setCurrentIndex(idx)
+        self.settings.setValue("root", str(self.store.root))
+
+    def closeEvent(self, e: QCloseEvent) -> None:  # noqa: N802
+        if not self.save_all(ask=True):
+            e.ignore()
+            return
+        self.settings.setValue("geometry", self.saveGeometry())
+        self.settings.setValue("windowState", self.saveState())
+        self.settings.setValue("preview", self.preview_on)
+        self.settings.setValue("openFiles", [str(t.path) for t in self.all_tabs()])
+        self.settings.setValue("currentTab", self.tabs.currentIndex())
+        e.accept()
+

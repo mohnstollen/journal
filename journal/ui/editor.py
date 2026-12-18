@@ -1,0 +1,319 @@
+"""Markdown-Editor: Hervorhebung, Formatierungsbefehle, Listen fortsetzen."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import (
+    QColor, QFont, QFontDatabase, QKeyEvent, QKeySequence, QSyntaxHighlighter, QTextCharFormat,
+    QTextCursor, QTextDocument,
+)
+from PySide6.QtWidgets import QPlainTextEdit
+
+from ..core.weeks import DAY_HEADING_RE
+
+LIST_PREFIX_RE = re.compile(
+    r"^(?P<indent>\s*)(?:(?P<task>[-*+] \[[ xX]\] )|(?P<bullet>[-*+] )|(?P<num>\d+)(?P<delim>[.)]) |(?P<quote>> ))"
+)
+ANY_PREFIX_RE = re.compile(r"^(\s*)(?:[-*+] \[[ xX]\] |[-*+] |\d+[.)] |> |#{1,6} )")
+HEADING_RE = re.compile(r"^(#{1,6})\s+")
+URL_RE = re.compile(r"^(https?://|www\.|mailto:)\S+$")
+
+
+def u16(text: str) -> int:
+    """Länge in UTF-16-Einheiten – so zählt Qt Positionen (Emoji = 2)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+class MarkdownHighlighter(QSyntaxHighlighter):
+    IN_CODE = 1
+
+    def __init__(self, document: QTextDocument):
+        super().__init__(document)
+        accent = QColor("#2a6fb0")
+        muted = QColor("#888888")
+
+        self.day = QTextCharFormat()
+        self.day.setFontWeight(QFont.Bold)
+        self.day.setForeground(accent)
+        self.day.setFontPointSize(document.defaultFont().pointSizeF() * 1.25)
+
+        self.heading = QTextCharFormat()
+        self.heading.setFontWeight(QFont.Bold)
+
+        self.bold = QTextCharFormat()
+        self.bold.setFontWeight(QFont.Bold)
+        self.italic = QTextCharFormat()
+        self.italic.setFontItalic(True)
+        self.code = QTextCharFormat()
+        self.code.setForeground(QColor("#a0522d"))
+        self.link = QTextCharFormat()
+        self.link.setForeground(accent)
+        self.link.setFontUnderline(True)
+        self.muted = QTextCharFormat()
+        self.muted.setForeground(muted)
+        self.done = QTextCharFormat()
+        self.done.setForeground(muted)
+        self.done.setFontStrikeOut(True)
+        self.tag = QTextCharFormat()
+        self.tag.setForeground(QColor("#2e8b57"))
+
+        self.inline_rules = [
+            (re.compile(r"(\*\*|__)(?=\S)(.+?)(?<=\S)\1"), self.bold),
+            (re.compile(r"(?<![*_\w])([*_])(?![*_\s])(.+?)(?<![*_\s])\1(?![*_\w])"), self.italic),
+            (re.compile(r"`[^`]+`"), self.code),
+            (re.compile(r"\[[^\]]*\]\([^)]*\)|<https?://[^>]+>|https?://\S+"), self.link),
+            (re.compile(r"\[\[[^\]]+\]\]"), self.link),
+            (re.compile(r"(?<![\w#])[#@][\wäöüÄÖÜß][\w\-äöüÄÖÜß]*"), self.tag),
+        ]
+
+    def _fmt(self, text: str, start: int, length: int, fmt: QTextCharFormat) -> None:
+        self.setFormat(u16(text[:start]), u16(text[start:start + length]), fmt)
+
+    def highlightBlock(self, text: str) -> None:  # noqa: N802 (Qt-API)
+        in_code = self.previousBlockState() == self.IN_CODE
+        if text.lstrip().startswith("```"):
+            self._fmt(text, 0, len(text), self.code)
+            self.setCurrentBlockState(0 if in_code else self.IN_CODE)
+            return
+        if in_code:
+            self._fmt(text, 0, len(text), self.code)
+            self.setCurrentBlockState(self.IN_CODE)
+            return
+        self.setCurrentBlockState(0)
+
+        if DAY_HEADING_RE.match(text):
+            self._fmt(text, 0, len(text), self.day)
+            return
+        if HEADING_RE.match(text):
+            self._fmt(text, 0, len(text), self.heading)
+            return
+        if re.match(r"^\s*([-*_])(\s*\1){2,}\s*$", text):
+            self._fmt(text, 0, len(text), self.muted)
+            return
+        if re.match(r"^\s*[-*+] \[[xX]\] ", text):
+            self._fmt(text, 0, len(text), self.done)
+        elif text.lstrip().startswith(">"):
+            self._fmt(text, 0, len(text), self.muted)
+        else:
+            m = LIST_PREFIX_RE.match(text)
+            if m:
+                self._fmt(text, 0, m.end(), self.muted)
+
+        for pattern, fmt in self.inline_rules:
+            for m in pattern.finditer(text):
+                self._fmt(text, m.start(), m.end() - m.start(), fmt)
+
+
+class MarkdownEditor(QPlainTextEdit):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        font = QFontDatabase.systemFont(QFontDatabase.FixedFont)
+        if font.pointSizeF() < 11:
+            font.setPointSizeF(11)
+        self.setFont(font)
+        self.document().setDefaultFont(font)
+        self.setLineWrapMode(QPlainTextEdit.WidgetWidth)
+        self.setTabStopDistance(self.fontMetrics().horizontalAdvance(" ") * 4)
+        self.document().setDocumentMargin(12)
+        self.highlighter = MarkdownHighlighter(self.document())
+
+    # --- Navigation --------------------------------------------------------
+
+    def go_to(self, line: int, column: int = 0, length: int = 0, top: bool = False) -> None:
+        """Springt zu Zeile/Spalte (Python-Zeichen, 0-basiert) und markiert ``length`` Zeichen."""
+        block = self.document().findBlockByNumber(max(0, min(line, self.blockCount() - 1)))
+        text = block.text()
+        start = block.position() + u16(text[:column])
+        cursor = QTextCursor(block)
+        cursor.setPosition(start)
+        if length:
+            cursor.setPosition(start + u16(text[column:column + length]), QTextCursor.KeepAnchor)
+        self.setTextCursor(cursor)
+        if top:
+            bar = self.verticalScrollBar()
+            bar.setValue(bar.maximum())
+            self.ensureCursorVisible()
+        else:
+            self.centerCursor()
+        self.setFocus()
+
+    # --- Formatierung ------------------------------------------------------
+
+    def _text_between(self, start: int, end: int) -> str:
+        c = QTextCursor(self.document())
+        c.setPosition(max(0, start))
+        c.setPosition(min(end, self.document().characterCount() - 1), QTextCursor.KeepAnchor)
+        return c.selectedText()
+
+    def wrap(self, left: str, right: str | None = None, placeholder: str = "Text") -> None:
+        """Umschließt die Auswahl (oder fügt Platzhalter ein). Erneut = entfernen."""
+        right = left if right is None else right
+        c = self.textCursor()
+        c.beginEditBlock()
+        try:
+            if not c.hasSelection():
+                c.insertText(left + placeholder + right)
+                end = c.position() - len(right)
+                c.setPosition(end - u16(placeholder))
+                c.setPosition(end, QTextCursor.KeepAnchor)
+                return
+            start, end = c.selectionStart(), c.selectionEnd()
+            selected = c.selectedText().replace("\u2029", "\n")
+            if (len(selected) >= len(left) + len(right)
+                    and selected.startswith(left) and selected.endswith(right)):
+                inner = selected[len(left):len(selected) - len(right)]
+                c.insertText(inner)
+                c.setPosition(start)
+                c.setPosition(start + u16(inner), QTextCursor.KeepAnchor)
+                return
+            if (self._text_between(start - len(left), start) == left
+                    and self._text_between(end, end + len(right)) == right):
+                c.setPosition(start - len(left))
+                c.setPosition(end + len(right), QTextCursor.KeepAnchor)
+                c.insertText(selected)
+                c.setPosition(start - len(left))
+                c.setPosition(start - len(left) + u16(selected), QTextCursor.KeepAnchor)
+                return
+            c.insertText(left + selected + right)
+            c.setPosition(start + len(left))
+            c.setPosition(start + len(left) + u16(selected), QTextCursor.KeepAnchor)
+        finally:
+            c.endEditBlock()
+            self.setTextCursor(c)
+
+    def _selected_blocks(self):
+        c = self.textCursor()
+        doc = self.document()
+        first = doc.findBlock(c.selectionStart())
+        last = doc.findBlock(c.selectionEnd())
+        if c.hasSelection() and last != first and c.selectionEnd() == last.position():
+            last = last.previous()
+        blocks = [first]
+        while blocks[-1] != last and blocks[-1].next().isValid():
+            blocks.append(blocks[-1].next())
+        return blocks
+
+    def _replace_line_prefix(self, block, new_prefix: str, old_len: int) -> None:
+        c = QTextCursor(block)
+        c.setPosition(block.position())
+        c.setPosition(block.position() + old_len, QTextCursor.KeepAnchor)
+        c.insertText(new_prefix)
+
+    def toggle_line_prefix(self, prefix: str, numbered: bool = False) -> None:
+        """Setzt/entfernt Listen-, Checkbox- oder Zitat-Präfix für alle gewählten Zeilen."""
+        blocks = self._selected_blocks()
+        content = [b for b in blocks if b.text().strip()] or blocks
+        if numbered:
+            has = all(re.match(r"^\s*\d+[.)] ", b.text()) for b in content)
+        else:
+            has = all(b.text().lstrip().startswith(prefix) for b in content)
+        c = self.textCursor()
+        c.beginEditBlock()
+        n = 1
+        for b in blocks:
+            text = b.text()
+            if b not in content:
+                continue
+            m = ANY_PREFIX_RE.match(text)
+            indent = re.match(r"^\s*", text).group(0)
+            old_len = m.end() if m else len(indent)
+            if has:
+                self._replace_line_prefix(b, indent, old_len)
+            else:
+                self._replace_line_prefix(b, indent + (f"{n}. " if numbered else prefix), old_len)
+                n += 1
+        c.endEditBlock()
+
+    def cycle_heading(self) -> None:
+        """Keine → # → ## → ### → keine"""
+        c = self.textCursor()
+        c.beginEditBlock()
+        for b in self._selected_blocks():
+            m = HEADING_RE.match(b.text())
+            level = len(m.group(1)) if m else 0
+            new = "" if level >= 3 else "#" * (level + 1) + " "
+            if m:
+                self._replace_line_prefix(b, new, m.end())
+            else:
+                pm = ANY_PREFIX_RE.match(b.text())
+                self._replace_line_prefix(b, new, pm.end() if pm else 0)
+        c.endEditBlock()
+
+    def insert_code(self) -> None:
+        c = self.textCursor()
+        if c.hasSelection() and "\u2029" in c.selectedText():
+            text = c.selectedText().replace("\u2029", "\n")
+            c.insertText("```\n" + text.rstrip("\n") + "\n```\n")
+            self.setTextCursor(c)
+        else:
+            self.wrap("`", "`", "Code")
+
+    def insert_link(self) -> None:
+        c = self.textCursor()
+        sel = c.selectedText().strip()
+        if sel and URL_RE.match(sel):
+            c.insertText(f"[Linktext]({sel})")
+            end = c.position() - len(sel) - 3
+            c.setPosition(end - len("Linktext"))
+            c.setPosition(end, QTextCursor.KeepAnchor)
+        else:
+            label = sel or "Linktext"
+            c.insertText(f"[{label}](https://)")
+            end = c.position() - 1
+            c.setPosition(end - len("https://"))
+            c.setPosition(end, QTextCursor.KeepAnchor)
+        self.setTextCursor(c)
+
+    def insert_rule(self) -> None:
+        c = self.textCursor()
+        c.clearSelection()
+        c.movePosition(QTextCursor.EndOfBlock)
+        c.insertText("\n\n---\n\n" if c.block().text().strip() else "---\n\n")
+        self.setTextCursor(c)
+
+    def insert_timestamp(self) -> None:
+        self.textCursor().insertText(f"{datetime.now():%H:%M} – ")
+
+    # --- Tastatur ----------------------------------------------------------
+
+    def event(self, e: QEvent) -> bool:
+        # Unter X11/KDE belegt Qts Texteditor u. a. Strg+K (bis Zeilenende löschen)
+        # und Strg+E (Zeilenende) selbst. Kürzel der App-Aktionen haben Vorrang.
+        if e.type() == QEvent.ShortcutOverride:
+            seq = QKeySequence(e.keyCombination())
+            for action in self.window().actions():
+                if any(s.matches(seq) == QKeySequence.ExactMatch for s in action.shortcuts()):
+                    e.ignore()
+                    return True
+        return super().event(e)
+
+    # --- Listen beim Enter fortsetzen -------------------------------------
+
+    def keyPressEvent(self, e: QKeyEvent) -> None:  # noqa: N802
+        if (e.key() in (Qt.Key_Return, Qt.Key_Enter)
+                and not e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier)
+                and not self.textCursor().hasSelection()):
+            c = self.textCursor()
+            text = c.block().text()
+            m = LIST_PREFIX_RE.match(text)
+            if m and c.positionInBlock() >= m.end():
+                if not text[m.end():].strip() and c.atBlockEnd():
+                    # leerer Listenpunkt + Enter = Liste beenden
+                    c.movePosition(QTextCursor.StartOfBlock)
+                    c.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
+                    c.removeSelectedText()
+                    return
+                indent = m.group("indent")
+                if m.group("task"):
+                    nxt = indent + m.group("task")[0] + " [ ] "
+                elif m.group("num"):
+                    nxt = f"{indent}{int(m.group('num')) + 1}{m.group('delim')} "
+                else:
+                    nxt = indent + (m.group("bullet") or m.group("quote"))
+                c.insertText("\n" + nxt)
+                self.ensureCursorVisible()
+                return
+        super().keyPressEvent(e)
