@@ -63,7 +63,7 @@ Stand: 18.12.2026
 ### Ordnen ohne Aufwand
 - [x] **#tags** und **@personen** im Text, Seitenleiste mit Filter
 - [x] **Gliederung** der offenen Datei (Tage als Sprungmarken)
-- [ ] **Interne Links** `[[2025/KW12]]` und **Backlinks**
+- [x] **Interne Links** `[[2025/KW12]]` und **Backlinks**
 - [x] **Offene Todos** (`- [ ]`) aus allen Wochen gesammelt anzeigen
 
 ### Suche, erweitert
