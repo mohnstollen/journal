@@ -51,7 +51,7 @@ Stand: 18.12.2026
 - [x] **„Heute“-Button / Strg+T**: aktuelle KW öffnen, bei Bedarf aus Template anlegen, Cursor unter den heutigen Tag
 - [x] **Zeitstempel per Shortcut** (z. B. `21:14 –`)
 - [x] **Autosave**
-- [ ] **Fokusmodus** (ablenkungsfrei, Typewriter-Scrolling)
+- [x] **Fokusmodus** (ablenkungsfrei, Typewriter-Scrolling)
 - [ ] **Deutsche Rechtschreibprüfung** (hunspell)
 
 ### Rückschau, erweitert

@@ -11,7 +11,7 @@ from PySide6.QtGui import (
     QColor, QFont, QFontDatabase, QKeyEvent, QKeySequence, QSyntaxHighlighter, QTextCharFormat,
     QTextCursor, QTextDocument,
 )
-from PySide6.QtWidgets import QCompleter, QPlainTextEdit
+from PySide6.QtWidgets import QCompleter, QFrame, QPlainTextEdit, QTextEdit
 
 from ..core.index import find_tags
 from ..core.links import LinkTarget, find_links
@@ -23,6 +23,7 @@ LIST_PREFIX_RE = re.compile(
 ANY_PREFIX_RE = re.compile(r"^(\s*)(?:[-*+] \[[ xX]\] |[-*+] |\d+[.)] |> |#{1,6} )")
 HEADING_RE = re.compile(r"^(#{1,6})\s+")
 URL_RE = re.compile(r"^(https?://|www\.|mailto:)\S+$")
+FOCUS_COLUMNS = 72   # Breite der Textspalte im Fokusmodus (Zeichen)
 
 
 def u16(text: str) -> int:
@@ -145,6 +146,12 @@ class MarkdownEditor(QPlainTextEdit):
         self.completer.setCompletionMode(QCompleter.PopupCompletion)
         self.completer.setMaxVisibleItems(12)
         self.completer.activated.connect(self._insert_completion)
+
+        # Fokusmodus
+        self.focus_mode = False
+        self.focus_dim = True
+        self._mouse_down = False
+        self.cursorPositionChanged.connect(self._on_cursor_moved)
 
     # --- Navigation --------------------------------------------------------
 
@@ -311,7 +318,8 @@ class MarkdownEditor(QPlainTextEdit):
         if e.type() == QEvent.ShortcutOverride:
             seq = QKeySequence(e.keyCombination())
             for action in self.window().actions():
-                if any(s.matches(seq) == QKeySequence.ExactMatch for s in action.shortcuts()):
+                if action.isEnabled() and any(
+                        s.matches(seq) == QKeySequence.ExactMatch for s in action.shortcuts()):
                     e.ignore()
                     return True
         return super().event(e)
@@ -339,7 +347,12 @@ class MarkdownEditor(QPlainTextEdit):
                 return link.target_text
         return None
 
+    def mousePressEvent(self, e) -> None:  # noqa: N802
+        self._mouse_down = True
+        super().mousePressEvent(e)
+
     def mouseReleaseEvent(self, e) -> None:  # noqa: N802
+        self._mouse_down = False
         if e.button() == Qt.LeftButton and e.modifiers() & Qt.ControlModifier:
             cursor = self.cursorForPosition(e.position().toPoint())
             link = self.link_at(cursor)
@@ -365,6 +378,89 @@ class MarkdownEditor(QPlainTextEdit):
         if e.key() == Qt.Key_Control:
             self.viewport().setCursor(Qt.IBeamCursor)
         super().keyReleaseEvent(e)
+
+    # --- Fokusmodus ---------------------------------------------------------
+
+    def set_focus_mode(self, on: bool, dim: bool | None = None) -> None:
+        """Schmale, mittige Textspalte, Schreibzeile in der Bildschirmmitte
+        (Typewriter-Scrolling) und – mit ``dim`` – übrige Absätze abgedunkelt."""
+        self.focus_mode = on
+        if dim is not None:
+            self.focus_dim = dim
+        self.setCenterOnScroll(on)   # erlaubt Scrollen über das Ende hinaus
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff if on else Qt.ScrollBarAsNeeded)
+        self.setFrameShape(QFrame.NoFrame if on else QFrame.StyledPanel)
+        # Ränder neben der Spalte in Papierfarbe statt Fensterfarbe
+        self.setStyleSheet("MarkdownEditor { background: palette(base); }" if on else "")
+        self._update_margins()
+        self._update_focus_highlight()
+        if on:
+            self.centerCursor()
+
+    def focus_column_width(self) -> int:
+        return (self.fontMetrics().horizontalAdvance("n") * FOCUS_COLUMNS
+                + 2 * int(self.document().documentMargin()))
+
+    def _update_margins(self) -> None:
+        if self.focus_mode:
+            side = max(0, (self.width() - self.focus_column_width()) // 2)
+            self.setViewportMargins(side, 0, side, 0)
+        else:
+            self.setViewportMargins(0, 0, 0, 0)
+
+    def resizeEvent(self, e) -> None:  # noqa: N802
+        super().resizeEvent(e)
+        self._update_margins()
+        if self.focus_mode:
+            self.centerCursor()
+
+    def _on_cursor_moved(self) -> None:
+        if not self.focus_mode:
+            return
+        if not self._mouse_down:   # beim Klicken nicht wegspringen
+            self.centerCursor()
+        self._update_focus_highlight()
+
+    @staticmethod
+    def _is_boundary(text: str) -> bool:
+        return not text.strip() or bool(HEADING_RE.match(text)) or bool(DAY_HEADING_RE.match(text))
+
+    def paragraph_range(self) -> tuple[int, int]:
+        """(erste, letzte Blocknummer) des Absatzes am Cursor. Leerzeilen und
+        Überschriften begrenzen einen Absatz."""
+        block = self.textCursor().block()
+        if self._is_boundary(block.text()):
+            return block.blockNumber(), block.blockNumber()
+        first = last = block
+        while first.previous().isValid() and not self._is_boundary(first.previous().text()):
+            first = first.previous()
+        while last.next().isValid() and not self._is_boundary(last.next().text()):
+            last = last.next()
+        return first.blockNumber(), last.blockNumber()
+
+    def _update_focus_highlight(self) -> None:
+        if not (self.focus_mode and self.focus_dim):
+            self.setExtraSelections([])
+            return
+        doc = self.document()
+        first, last = self.paragraph_range()
+        start = doc.findBlockByNumber(first).position()
+        last_block = doc.findBlockByNumber(last)
+        end = last_block.position() + last_block.length() - 1
+        text = self.palette().color(self.foregroundRole())
+        base = self.palette().color(self.backgroundRole())
+        faded = QColor(*(round(b + (t - b) * 0.3) for t, b in (
+            (text.red(), base.red()), (text.green(), base.green()), (text.blue(), base.blue()))))
+        selections = []
+        for a, b in ((0, start), (end, doc.characterCount() - 1)):
+            if b > a:
+                sel = QTextEdit.ExtraSelection()
+                sel.cursor = QTextCursor(doc)
+                sel.cursor.setPosition(a)
+                sel.cursor.setPosition(b, QTextCursor.KeepAnchor)
+                sel.format.setForeground(faded)
+                selections.append(sel)
+        self.setExtraSelections(selections)
 
     # --- Vorschläge für interne Links --------------------------------------
 

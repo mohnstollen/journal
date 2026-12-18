@@ -58,6 +58,7 @@ Ohne Installation, direkt aus dem Repo: `python -m journal ORDNER`.
 | An diesem Tag | Gleicher Kalendertag in allen Vorjahren, Text direkt lesbar, Klick öffnet die Woche. Datum frei wählbar oder „Tag am Cursor“. Beim Start meldet die Statusleiste, ob es Einträge gibt. Der 29. Februar erscheint nur in Schaltjahren |
 | Offene Todos | Alle `- [ ]` aus allen Wochen (auch `* [ ]`, `1. [ ]`, nicht in Codeblöcken), nach Woche gruppiert, filterbar. Haken setzen = in der Datei abhaken (`[x]`). Ist die Woche offen, passiert das im Editor und lässt sich mit Strg+Z zurücknehmen |
 | Tags & Personen | `#tags` und `@personen` im Text werden hervorgehoben und gesammelt. Groß-/Kleinschreibung zählt nicht (`@anna` = `@Anna`). Mehrere wählen (Strg+Klick) zeigt Tage, an denen *alle* vorkommen. **Strg+Klick auf einen Tag im Text** öffnet die Leiste mit diesem Tag. Keine Tags sind: Überschriften, E-Mail-Adressen, URL-Anker, reine Zahlen (`#3`), Inline-Code |
+| Fokusmodus | **F11**: Vollbild ohne Menü, Toolbar, Leisten und Tabs, Text in einer mittigen Spalte (72 Zeichen). Typewriter-Scrolling: die Schreibzeile bleibt in der Bildschirmmitte, sobald mehr als eine halbe Seite Text darüber steht. Übrige Absätze werden abgedunkelt (Ansicht → abschaltbar). Unten rechts dezent Wortzahl und Uhrzeit. **Esc** oder F11 beendet, das vorherige Layout kommt zurück. Alle Kürzel (Strg+T, Alt+←/→ …) funktionieren weiter |
 | Interne Links | `[[2025/KW12]]` verweist auf eine Woche, `[[2025-03-12]]` oder `[[12.03.2025]]` auf einen Tag, `[[2025/KW12\|Urlaub]]` mit eigenem Text. Auch `[[2025-KW12]]` und `[[KW12 2025]]` funktionieren. Beim Tippen von `[[` erscheint eine Wochenliste (sucht auch im Datum, z. B. `[[03.`). **Strg+Klick** folgt dem Link, in der Vorschau reicht ein Klick. Links auf fehlende Wochen sind rot. Folgt man so einem Link, fragt die App, ob sie die Woche anlegen soll |
 | Backlinks | Leiste mit allen Stellen aus *anderen* Wochen, die auf die offene Woche oder einen ihrer Tage verweisen. Klick springt zur Stelle |
 | Kalender-Heatmap | Ein Jahr im GitHub-Stil, Farbe = Wörter pro Tag. Die vier Stufen richten sich nach deinen eigenen Tagen mit Text (Viertel), nicht nach festen Wortzahlen. Tooltip mit Datum und Wortzahl, Klick springt zum Tag. Darüber: geschriebene Tage, Wörter, Durchschnitt, längste und aktuelle Schreib-Serie. Unten im Fenster quer, in einer schmalen Seitenleiste automatisch hochkant |
@@ -71,6 +72,7 @@ Ohne Installation, direkt aus dem Repo: `python -m journal ORDNER`.
 | Strg+G | Woche öffnen / anlegen |
 | Alt+← / Alt+→ | Vorige / nächste Woche |
 | Strg+E | Vorschau ein/aus |
+| F11 / Esc | Fokusmodus ein / aus |
 | Strg+Shift+F | Suche |
 | Strg+Shift+A | An diesem Tag |
 | Strg+Shift+O | Offene Todos |
@@ -115,5 +117,5 @@ Aufbau:
 Umgesetzt sind alle Muss-Anforderungen sowie „Heute“, Zeitstempel, Autosave,
 Gliederung, Regex-Suche, Treffer mit Kontext, die Erkennung externer
 Änderungen und Konfliktdateien, „An diesem Tag“, offene Todos,
-#tags/@personen, die Kalender-Heatmap mit Schreib-Serie sowie interne Links
-mit Backlinks. Was noch offen ist, steht in `docs/anforderungen.md`.
+#tags/@personen, die Kalender-Heatmap mit Schreib-Serie , interne Links
+mit Backlinks und der Fokusmodus. Was noch offen ist, steht in `docs/anforderungen.md`.

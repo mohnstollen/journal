@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from PySide6.QtCore import QFileSystemWatcher, QSettings, Qt, QTimer
@@ -101,6 +101,15 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.conflict_label)
         self.statusBar().addPermanentWidget(self.words_label)
 
+        # Fokusmodus: dezente Anzeige unten rechts statt Statusleiste
+        self.focus_mode = False
+        self._pre_focus: dict = {}
+        self.focus_info = QLabel(self)
+        self.focus_info.setStyleSheet("color: palette(mid); padding: 4px 10px;")
+        self.focus_info.hide()
+        self._focus_clock = QTimer(self, interval=20_000)
+        self._focus_clock.timeout.connect(self._update_focus_info)
+
         # Dateien beobachten (Syncthing, FeatherPad …)
         self.watcher = QFileSystemWatcher(self)
         self.watcher.fileChanged.connect(self._file_changed)
@@ -154,6 +163,13 @@ class MainWindow(QMainWindow):
         self.act_preview = A("Vorschau", self.toggle_preview, "Ctrl+E",
                              "Splitscreen Markdown | Vorschau", checkable=True)
         self.act_preview.setChecked(self.preview_on)
+        self.act_focus = A("Fokus", self.toggle_focus, "F11",
+                           "Fokusmodus: Vollbild, nur Text, Schreibzeile in der Mitte", checkable=True)
+        self.act_focus_exit = A("Fokusmodus verlassen", lambda: self.set_focus_mode(False), "Esc")
+        self.act_focus_exit.setEnabled(False)
+        self.act_focus_dim = A("Im Fokusmodus übrige Absätze abdunkeln", self._focus_dim_changed,
+                               checkable=True)
+        self.act_focus_dim.setChecked(self.settings.value("focusDim", True, type=bool))
         self.act_search = A("Suchen …", self.show_search, "Ctrl+Shift+F", "Volltextsuche")
         self.act_refresh = A("Neu einlesen", self.refresh_tree, "F5")
         self.act_on_this_day = A("An diesem Tag", lambda: self._show_dock(self.on_this_day_dock),
@@ -200,6 +216,8 @@ class MainWindow(QMainWindow):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu("&Ansicht")
         m.addAction(self.act_preview)
+        m.addAction(self.act_focus)
+        m.addAction(self.act_focus_dim)
         m.addAction(self.act_search)
         m.addAction(self.act_on_this_day)
         m.addAction(self.act_todos)
@@ -218,7 +236,7 @@ class MainWindow(QMainWindow):
         for a in (self.act_today, self.act_week, None, self.act_bold, self.act_italic,
                   self.act_heading, self.act_bullet, self.act_numbered, self.act_task,
                   self.act_quote, self.act_code, self.act_link, self.act_rule, self.act_time,
-                  None, self.act_preview, self.act_search, self.act_on_this_day, self.act_todos,
+                  None, self.act_preview, self.act_focus, self.act_search, self.act_on_this_day, self.act_todos,
                   self.act_tags, self.act_heatmap, self.act_backlinks):
             tb.addSeparator() if a is None else tb.addAction(a)
         self.addToolBar(tb)
@@ -298,7 +316,9 @@ class MainWindow(QMainWindow):
                 self.tabs.setCurrentIndex(i)
                 return tab
         tab = DocumentTab(path, week or week_from_path(path))
-        tab.set_preview_visible(self.preview_on)
+        tab.set_preview_visible(self.preview_on and not self.focus_mode)
+        if self.focus_mode:
+            tab.editor.set_focus_mode(True, self.act_focus_dim.isChecked())
         tab.modifiedChanged.connect(lambda _m, t=tab: self._update_tab_title(t))
         tab.message.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
         tab.editor.textChanged.connect(self._on_edit)
@@ -459,6 +479,84 @@ class MainWindow(QMainWindow):
     def _update_words(self) -> None:
         tab = self.current_tab()
         self.words_label.setText(f"{len(WORD_RE.findall(tab.text()))} Wörter" if tab else "")
+        if self.focus_mode and not self._focus_hint_active:
+            self._update_focus_info()
+
+    # --- Fokusmodus ----------------------------------------------------------
+
+    _focus_hint_active = False
+
+    def toggle_focus(self) -> None:
+        self.set_focus_mode(self.act_focus.isChecked())
+
+    def set_focus_mode(self, on: bool) -> None:
+        if on == self.focus_mode:
+            self.act_focus.setChecked(on)
+            return
+        self.focus_mode = on
+        self.act_focus.setChecked(on)
+        self.act_focus_exit.setEnabled(on)
+        dim = self.act_focus_dim.isChecked()
+        if on:
+            self._pre_focus = {"state": self.saveState(), "window": self.windowState()}
+            for dock in self.findChildren(QDockWidget):
+                dock.hide()
+            for bar in self.findChildren(QToolBar):
+                bar.hide()
+            self.menuBar().hide()
+            self.statusBar().hide()
+            self.tabs.tabBar().hide()
+            self.showFullScreen()
+            self._focus_clock.start()
+            self._focus_hint_active = True
+            self.focus_info.setText("Fokusmodus – Esc oder F11 zum Beenden")
+            self._place_focus_info()
+            self.focus_info.show()
+            self.focus_info.raise_()
+            QTimer.singleShot(3000, self._end_focus_hint)
+        else:
+            self._focus_clock.stop()
+            self.focus_info.hide()
+            self.menuBar().show()
+            self.statusBar().show()
+            self.tabs.tabBar().show()
+            self.setWindowState(self._pre_focus.get("window", Qt.WindowNoState))
+            if "state" in self._pre_focus:
+                self.restoreState(self._pre_focus["state"])
+        for tab in self.all_tabs():
+            tab.set_preview_visible(self.preview_on and not on)
+            tab.editor.set_focus_mode(on, dim)
+        tab = self.current_tab()
+        if tab:
+            tab.editor.setFocus()
+
+    def _end_focus_hint(self) -> None:
+        self._focus_hint_active = False
+        if self.focus_mode:
+            self._update_focus_info()
+
+    def _update_focus_info(self) -> None:
+        tab = self.current_tab()
+        words = len(WORD_RE.findall(tab.text())) if tab else 0
+        self.focus_info.setText(f"{words} Wörter · {datetime.now():%H:%M}")
+        self._place_focus_info()
+
+    def _place_focus_info(self) -> None:
+        self.focus_info.adjustSize()
+        self.focus_info.move(self.width() - self.focus_info.width() - 12,
+                             self.height() - self.focus_info.height() - 8)
+
+    def _focus_dim_changed(self) -> None:
+        dim = self.act_focus_dim.isChecked()
+        self.settings.setValue("focusDim", dim)
+        if self.focus_mode:
+            for tab in self.all_tabs():
+                tab.editor.set_focus_mode(True, dim)
+
+    def resizeEvent(self, e) -> None:  # noqa: N802
+        super().resizeEvent(e)
+        if self.focus_info.isVisible():
+            self._place_focus_info()
 
     # --- Externe Änderungen ------------------------------------------------
 
@@ -672,6 +770,7 @@ class MainWindow(QMainWindow):
         if not self.save_all(ask=True):
             e.ignore()
             return
+        self.set_focus_mode(False)   # sonst würde das leere Fokus-Layout gespeichert
         self.settings.setValue("geometry", self.saveGeometry())
         self.settings.setValue("windowState", self.saveState())
         self.settings.setValue("preview", self.preview_on)
