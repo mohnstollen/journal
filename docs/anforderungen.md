@@ -73,7 +73,7 @@ Stand: 18.12.2026
 
 ### Daten & Sicherheit
 - [x] **Externe Änderungen erkennen** (Syncthing, paralleles Bearbeiten in FeatherPad), Konfliktdateien erkennen
-- [ ] **Git-Versionierung** im Hintergrund
+- [x] **Git-Versionierung** im Hintergrund – *nur lokal, ohne Push*
 - [ ] Optional **Verschlüsselung** (age/gpg)
 
 ### Ausgabe

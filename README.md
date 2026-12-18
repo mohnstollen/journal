@@ -62,6 +62,7 @@ Ohne Installation, direkt aus dem Repo: `python -m journal ORDNER`.
 | Interne Links | `[[2025/KW12]]` verweist auf eine Woche, `[[2025-03-12]]` oder `[[12.03.2025]]` auf einen Tag, `[[2025/KW12\|Urlaub]]` mit eigenem Text. Auch `[[2025-KW12]]` und `[[KW12 2025]]` funktionieren. Beim Tippen von `[[` erscheint eine Wochenliste (sucht auch im Datum, z. B. `[[03.`). **Strg+Klick** folgt dem Link, in der Vorschau reicht ein Klick. Links auf fehlende Wochen sind rot. Folgt man so einem Link, fragt die App, ob sie die Woche anlegen soll |
 | Backlinks | Leiste mit allen Stellen aus *anderen* Wochen, die auf die offene Woche oder einen ihrer Tage verweisen. Klick springt zur Stelle |
 | Kalender-Heatmap | Ein Jahr im GitHub-Stil, Farbe = Wörter pro Tag. Die vier Stufen richten sich nach deinen eigenen Tagen mit Text (Viertel), nicht nach festen Wortzahlen. Tooltip mit Datum und Wortzahl, Klick springt zum Tag. Darüber: geschriebene Tage, Wörter, Durchschnitt, längste und aktuelle Schreib-Serie. Unten im Fenster quer, in einer schmalen Seitenleiste automatisch hochkant |
+| Versionierung | **Datei → Versionierung (Git, nur lokal)**, einmal einschalten. Danach entsteht drei Minuten nach dem letzten Speichern und beim Beenden automatisch ein Stand, z. B. „KW51 2026: +120 Wörter“. **Ansicht → Versionen** zeigt die Stände der offenen Woche mit farbigem Vergleich zum aktuellen Text. „Wiederherstellen“ ersetzt den Text im Editor (Strg+Z macht es rückgängig). **Es wird nichts hochgeladen**: Die App enthält keinen push/pull/remote-Befehl, ein Test stellt das sicher. Ist der Ordner ein Syncthing-Ordner, kommt `/.git` in die `.stignore`, jeder Rechner führt seine eigene Geschichte. Commit-Signierung und Git-Hooks aus deiner globalen Git-Konfiguration werden für diese Commits abgeschaltet, es poppt also nie eine Passwortabfrage auf. Ausschalten lässt die bisherige Geschichte im Ordner `.git` stehen |
 | Sicherheit | Autosave (1,5 s nach dem Tippen, beim Fensterwechsel, beim Schließen). Externe Änderungen werden erkannt: ohne eigene Änderungen wird still neu geladen, sonst erscheint eine gelbe Leiste mit „Externe Version laden“, „Meine Version speichern“ oder „Meine als Kopie sichern“. Syncthing-Konfliktdateien werden in der Statusleiste gemeldet |
 
 ## Tastenkürzel
@@ -73,6 +74,7 @@ Ohne Installation, direkt aus dem Repo: `python -m journal ORDNER`.
 | Alt+← / Alt+→ | Vorige / nächste Woche |
 | Strg+E | Vorschau ein/aus |
 | F11 / Esc | Fokusmodus ein / aus |
+| Strg+Shift+V | Versionen der offenen Woche |
 | Strg+Shift+F | Suche |
 | Strg+Shift+A | An diesem Tag |
 | Strg+Shift+O | Offene Todos |
@@ -107,7 +109,7 @@ Aufbau:
 
 - `journal/core/`: ohne Qt. ISO-Wochen, Tagesüberschriften, Template (`weeks.py`),
   Dateiablage (`store.py`), Volltextsuche (`search.py`), Index für Todos, Tags und
-  „An diesem Tag“ (`index.py`, liest nur geänderte Dateien neu), interne Links (`links.py`). Ließe sich auch für eine
+  „An diesem Tag“ (`index.py`, liest nur geänderte Dateien neu), interne Links (`links.py`), lokale Versionierung (`versioning.py`). Ließe sich auch für eine
   spätere Web-Variante wiederverwenden.
 - `journal/ui/`: PySide6-Oberfläche (Hauptfenster, Tab mit Editor/Vorschau,
   Dialoge, Suchpanel).
@@ -118,4 +120,4 @@ Umgesetzt sind alle Muss-Anforderungen sowie „Heute“, Zeitstempel, Autosave,
 Gliederung, Regex-Suche, Treffer mit Kontext, die Erkennung externer
 Änderungen und Konfliktdateien, „An diesem Tag“, offene Todos,
 #tags/@personen, die Kalender-Heatmap mit Schreib-Serie , interne Links
-mit Backlinks und der Fokusmodus. Was noch offen ist, steht in `docs/anforderungen.md`.
+mit Backlinks, der Fokusmodus und die lokale Versionierung mit Git. Was noch offen ist, steht in `docs/anforderungen.md`.
