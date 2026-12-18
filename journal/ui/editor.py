@@ -8,13 +8,14 @@ from datetime import datetime
 
 from PySide6.QtCore import QEvent, QStringListModel, Qt, Signal
 from PySide6.QtGui import (
-    QColor, QFont, QFontDatabase, QKeyEvent, QKeySequence, QSyntaxHighlighter, QTextCharFormat,
+    QAction, QColor, QFont, QFontDatabase, QKeyEvent, QKeySequence, QSyntaxHighlighter, QTextCharFormat,
     QTextCursor, QTextDocument,
 )
 from PySide6.QtWidgets import QCompleter, QFrame, QPlainTextEdit, QTextEdit
 
 from ..core.index import find_tags
 from ..core.links import LinkTarget, find_links
+from ..core.spelling import SpellChecker
 from ..core.weeks import DAY_HEADING_RE
 
 LIST_PREFIX_RE = re.compile(
@@ -67,6 +68,9 @@ class MarkdownHighlighter(QSyntaxHighlighter):
         self.broken.setUnderlineColor(QColor("#c0392b"))
         # Wird vom Hauptfenster gesetzt: existiert das Linkziel?
         self.link_exists: Callable[[LinkTarget], bool] | None = None
+        # Rechtschreibprüfung (None = aus) und das Wort, das gerade getippt wird
+        self.spell: SpellChecker | None = None
+        self.typing_at: Callable[[object], int | None] | None = None
 
         self.tag = QTextCharFormat()
         self.tag.setForeground(QColor("#2e8b57"))
@@ -98,6 +102,7 @@ class MarkdownHighlighter(QSyntaxHighlighter):
             return
         if HEADING_RE.match(text):
             self._fmt(text, 0, len(text), self.heading)
+            self._spellcheck(text)
             return
         if re.match(r"^\s*([-*_])(\s*\1){2,}\s*$", text):
             self._fmt(text, 0, len(text), self.muted)
@@ -119,10 +124,35 @@ class MarkdownHighlighter(QSyntaxHighlighter):
         for link in find_links(text):
             ok = link.target is not None and (self.link_exists is None or self.link_exists(link.target))
             self._fmt(text, link.column, link.length, self.link if ok else self.broken)
+        self._spellcheck(text)
+
+    def misspelled(self, text: str) -> list[tuple[int, int, str]]:
+        if self.spell is None or not text.strip():
+            return []
+        try:
+            return self.spell.misspelled(text)
+        except Exception:  # noqa: BLE001 – Wörterbuchfehler dürfen das Schreiben nie stören
+            return []
+
+    def _spellcheck(self, text: str) -> None:
+        if self.spell is None:
+            return
+        typing = self.typing_at(self.currentBlock()) if self.typing_at else None
+        for col, n, _word in self.misspelled(text):
+            if typing is not None and col <= typing <= col + n:
+                continue                     # Wort wird gerade getippt
+            start, end = u16(text[:col]), u16(text[:col + n])
+            for i in range(start, end):      # vorhandene Formatierung behalten
+                f = self.format(i)
+                f.setUnderlineStyle(QTextCharFormat.SpellCheckUnderline)
+                f.setUnderlineColor(QColor("#d0342c"))
+                self.setFormat(i, 1, f)
 
 
 class MarkdownEditor(QPlainTextEdit):
     tagActivated = Signal(str, str)   # Strg+Klick auf #tag / @person: (art, name)
+    wordAdded = Signal(str)           # Rechtschreibung: ins eigene Wörterbuch
+    wordIgnored = Signal(str)         # Rechtschreibung: bis Programmende ignorieren
     linkActivated = Signal(str)       # Strg+Klick auf [[ziel]]: Zieltext
 
     def __init__(self, parent=None):
@@ -146,6 +176,11 @@ class MarkdownEditor(QPlainTextEdit):
         self.completer.setCompletionMode(QCompleter.PopupCompletion)
         self.completer.setMaxVisibleItems(12)
         self.completer.activated.connect(self._insert_completion)
+
+        # Rechtschreibung: das Wort am Cursor erst anmerken, wenn es fertig ist
+        self._typing_block = None
+        self.highlighter.typing_at = self._typing_at
+        self.cursorPositionChanged.connect(self._spell_cursor_moved)
 
         # Fokusmodus
         self.focus_mode = False
@@ -349,6 +384,7 @@ class MarkdownEditor(QPlainTextEdit):
 
     def mousePressEvent(self, e) -> None:  # noqa: N802
         self._mouse_down = True
+        self._stop_typing()
         super().mousePressEvent(e)
 
     def mouseReleaseEvent(self, e) -> None:  # noqa: N802
@@ -517,7 +553,87 @@ class MarkdownEditor(QPlainTextEdit):
 
     # --- Listen beim Enter fortsetzen -------------------------------------
 
+    # --- Rechtschreibung -----------------------------------------------------
+
+    def set_spellchecker(self, spell: SpellChecker | None) -> None:
+        self.highlighter.spell = spell
+        self.highlighter.rehighlight()
+
+    def _typing_at(self, block) -> int | None:
+        """Python-Index des Cursors, wenn in diesem Block gerade getippt wird."""
+        c = self.textCursor()
+        if self._typing_block is None or block != c.block():
+            return None
+        return self._py_index(c)
+
+    def _stop_typing(self) -> None:
+        block = self._typing_block
+        self._typing_block = None
+        if block is not None and block.isValid() and self.highlighter.spell is not None:
+            self.highlighter.rehighlightBlock(block)
+
+    def _spell_cursor_moved(self) -> None:
+        if self._typing_block is not None and self.textCursor().block() != self._typing_block:
+            self._stop_typing()
+
+    def misspelled_at(self, cursor: QTextCursor) -> tuple[int, int, str] | None:
+        idx = self._py_index(cursor)
+        for col, n, word in self.highlighter.misspelled(cursor.block().text()):
+            if col <= idx <= col + n:
+                return col, n, word
+        return None
+
+    def contextMenuEvent(self, e) -> None:  # noqa: N802
+        self.build_context_menu(e.pos()).exec(e.globalPos())
+
+    def build_context_menu(self, pos):
+        """Standardmenü, bei falsch geschriebenen Wörtern oben mit Vorschlägen."""
+        menu = self.createStandardContextMenu(pos)
+        spell = self.highlighter.spell
+        cursor = self.cursorForPosition(pos)
+        hit = self.misspelled_at(cursor) if spell else None
+        if hit:
+            col, n, word = hit
+            first = menu.actions()[0] if menu.actions() else None
+            suggestions = spell.suggest(word)
+            for s in suggestions:
+                a = QAction(s, menu)
+                f = a.font()
+                f.setBold(True)
+                a.setFont(f)
+                a.triggered.connect(lambda _=False, s=s, b=cursor.block(): self._replace_word(b, col, n, s))
+                menu.insertAction(first, a)
+            if not suggestions:
+                none = QAction("(keine Vorschläge)", menu)
+                none.setEnabled(False)
+                menu.insertAction(first, none)
+            add = QAction(f"„{word}“ zum Wörterbuch hinzufügen", menu)
+            add.triggered.connect(lambda: self.wordAdded.emit(word))
+            ignore = QAction("Ignorieren (bis zum Beenden)", menu)
+            ignore.triggered.connect(lambda: self.wordIgnored.emit(word))
+            menu.insertSeparator(first)
+            menu.insertAction(first, add)
+            menu.insertAction(first, ignore)
+            menu.insertSeparator(first)
+        return menu
+
+    def _replace_word(self, block, col: int, n: int, replacement: str) -> None:
+        text = block.text()
+        c = QTextCursor(block)
+        c.setPosition(block.position() + u16(text[:col]))
+        c.setPosition(block.position() + u16(text[:col + n]), QTextCursor.KeepAnchor)
+        c.insertText(replacement)
+        self.setTextCursor(c)
+
     def keyPressEvent(self, e: QKeyEvent) -> None:  # noqa: N802
+        text = e.text()
+        if text and text.isprintable() and not e.modifiers() & Qt.ControlModifier:
+            if text[0].isalpha() or text in "-'’":
+                self._typing_block = self.textCursor().block()   # Wort entsteht gerade
+            elif self._typing_block is not None:
+                self._typing_block = None                         # Leerzeichen/Satzzeichen: fertig
+        elif e.key() not in (Qt.Key_Shift, Qt.Key_Control, Qt.Key_Alt, Qt.Key_Meta, Qt.Key_Backspace):
+            self._stop_typing()                                   # Pfeile, Enter, Pos1 …
         if self.completer.popup().isVisible() and e.key() in (
                 Qt.Key_Return, Qt.Key_Enter, Qt.Key_Escape, Qt.Key_Tab, Qt.Key_Backtab):
             e.ignore()   # die Vorschlagsliste übernimmt

@@ -52,7 +52,7 @@ Stand: 18.12.2026
 - [x] **Zeitstempel per Shortcut** (z. B. `21:14 –`)
 - [x] **Autosave**
 - [x] **Fokusmodus** (ablenkungsfrei, Typewriter-Scrolling)
-- [ ] **Deutsche Rechtschreibprüfung** (hunspell)
+- [x] **Deutsche Rechtschreibprüfung** (hunspell)
 
 ### Rückschau, erweitert
 - [x] **„An diesem Tag“**: gleicher Kalendertag in den Vorjahren

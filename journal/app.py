@@ -6,10 +6,19 @@ import argparse
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QLibraryInfo, QLocale, QSettings, QTranslator
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from . import __version__
+
+
+def install_german_qt(app: QApplication) -> None:
+    """Qt-eigene Texte (Rechtsklickmenü, Dialogknöpfe) auf Deutsch."""
+    path = QLibraryInfo.path(QLibraryInfo.TranslationsPath)
+    for name in ("qtbase",):
+        tr = QTranslator(app)
+        if tr.load(QLocale(QLocale.German, QLocale.Germany), name, "_", path):
+            app.installTranslator(tr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -22,6 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     app.setOrganizationName("journal")
     app.setApplicationName("Journal")
     app.setApplicationVersion(__version__)
+    install_german_qt(app)
 
     settings = QSettings()
     root = args.root or settings.value("root")

@@ -7,7 +7,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from PySide6.QtCore import QFileSystemWatcher, QSettings, Qt, QTimer
-from PySide6.QtGui import QAction, QCloseEvent, QFont, QKeySequence, QTextCursor
+from PySide6.QtGui import QAction, QActionGroup, QCloseEvent, QFont, QKeySequence, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QDockWidget, QFileDialog, QLabel, QListWidget, QListWidgetItem, QMainWindow,
     QMessageBox, QTabWidget, QToolBar, QTreeWidget, QTreeWidgetItem,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 from ..core.index import JournalIndex, Todo
 from ..core.links import LinkTarget, parse_link_target, week_link
 from ..core.search import SearchHit
+from ..core import spelling
 from ..core.store import JournalStore, read_text, write_text_atomic
 from ..core.versioning import GitError, GitHistory, git_available
 from ..core.weeks import IsoWeek, day_at_line, find_days, week_from_path
@@ -134,11 +135,13 @@ class MainWindow(QMainWindow):
         self._outline_timer = QTimer(self, singleShot=True, interval=400)
         self._outline_timer.timeout.connect(self.refresh_outline)
 
+        self.spell: spelling.SpellChecker | None = None
         self._build_actions()
         self.refresh_tree()
         self.refresh_panels()
         self._restore_state()
         self._apply_versioning_state()
+        self._apply_spelling()
         self._announce_on_this_day()
         QApplication.instance().applicationStateChanged.connect(self._app_state_changed)
 
@@ -217,6 +220,10 @@ class MainWindow(QMainWindow):
                               "Interner Link auf eine Woche oder einen Tag")
         self.act_rule = A("—", lambda: ed("insert_rule"), "Ctrl+Shift+-", "Trennlinie")
         self.act_time = A("🕑", lambda: ed("insert_timestamp"), "Ctrl+Shift+T", "Zeitstempel einfügen")
+        self.act_spell = A("Rechtschreibprüfung", self._spell_toggled, "F7",
+                           "Deutsche Rechtschreibung prüfen (Rechtsklick auf ein Wort: Vorschläge)",
+                           checkable=True)
+        self.act_spell.setChecked(self.settings.value("spellcheck", True, type=bool))
 
         bold_font = QFont()
         bold_font.setBold(True)
@@ -234,8 +241,19 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&Format")
         for a in (self.act_bold, self.act_italic, self.act_heading, None, self.act_bullet,
                   self.act_numbered, self.act_task, self.act_quote, None, self.act_code,
-                  self.act_link, self.act_wikilink, self.act_rule, None, self.act_time):
+                  self.act_link, self.act_wikilink, self.act_rule, None, self.act_time, None,
+                  self.act_spell):
             m.addSeparator() if a is None else m.addAction(a)
+        self.spell_lang_menu = m.addMenu("Wörterbuch")
+        self.spell_lang_group = QActionGroup(self)
+        current = self.settings.value("spellLanguage", "", type=str)
+        for lang in spelling.languages():
+            a = QAction(lang, self, checkable=True)
+            a.setChecked(lang == current)
+            a.triggered.connect(lambda _=False, lang=lang: self._spell_language(lang))
+            self.spell_lang_group.addAction(a)
+            self.spell_lang_menu.addAction(a)
+        self.spell_lang_menu.setEnabled(bool(self.spell_lang_group.actions()))
         m = mb.addMenu("&Ansicht")
         m.addAction(self.act_preview)
         m.addAction(self.act_focus)
@@ -349,6 +367,9 @@ class MainWindow(QMainWindow):
         tab.linkActivated.connect(self.open_link)
         tab.editor.set_link_targets(self._link_targets)
         tab.editor.highlighter.link_exists = self._link_exists
+        tab.editor.highlighter.spell = self.spell
+        tab.editor.wordAdded.connect(self._spell_add)
+        tab.editor.wordIgnored.connect(self._spell_ignore)
         tab.editor.highlighter.rehighlight()
         tab.saved.connect(lambda _p: self._index_timer.start())
         tab.saved.connect(lambda _p: self._on_saved_for_git())
@@ -467,6 +488,7 @@ class MainWindow(QMainWindow):
         self.git = GitHistory(self.store.root)
         self.versions.git = self.git
         self._apply_versioning_state()
+        self._apply_spelling()                   # eigenes Wörterbuch liegt im Ordner
         self.index = JournalIndex(self.store)
         self.index.refresh()
         for panel in (self.on_this_day, self.todos, self.tag_panel, self.heatmap, self.backlinks):
@@ -650,6 +672,57 @@ class MainWindow(QMainWindow):
                 return
         tab.editor.go_to(0, top=True)
         self.statusBar().showMessage(f"Keine Überschrift für den {day:%d.%m.%Y} in {week}", 5000)
+
+    # --- Rechtschreibung --------------------------------------------------------
+
+    def _apply_spelling(self) -> None:
+        ok, why = spelling.available()
+        self.act_spell.setEnabled(ok)
+        if not ok:
+            self.act_spell.setToolTip(f"Nicht verfügbar: {why}")
+        self.spell = None
+        if ok and self.act_spell.isChecked():
+            lang = self.settings.value("spellLanguage", "", type=str) or None
+            try:
+                self.spell = spelling.SpellChecker(lang, self.store.root / spelling.PERSONAL_FILE)
+            except Exception as e:  # noqa: BLE001
+                self.statusBar().showMessage(f"Rechtschreibprüfung nicht verfügbar: {e}", 8000)
+            if self.spell is not None:
+                for a in self.spell_lang_group.actions():
+                    a.setChecked(a.text() == self.spell.language)
+        for tab in self.all_tabs():
+            tab.editor.set_spellchecker(self.spell)
+
+    def _spell_toggled(self) -> None:
+        self.settings.setValue("spellcheck", self.act_spell.isChecked())
+        self._apply_spelling()
+
+    def _spell_language(self, lang: str) -> None:
+        self.settings.setValue("spellLanguage", lang)
+        if not self.act_spell.isChecked():
+            self.act_spell.setChecked(True)
+            self.settings.setValue("spellcheck", True)
+        self._apply_spelling()
+
+    def _spell_rehighlight(self) -> None:
+        for tab in self.all_tabs():
+            tab.editor.highlighter.rehighlight()
+
+    def _spell_add(self, word: str) -> None:
+        if self.spell is None:
+            return
+        try:
+            self.spell.add(word)
+        except OSError as e:
+            self.statusBar().showMessage(f"Wörterbuch nicht gespeichert: {e}", 6000)
+            return
+        self.statusBar().showMessage(f"„{word}“ ins Wörterbuch aufgenommen ({spelling.PERSONAL_FILE})", 4000)
+        self._spell_rehighlight()
+
+    def _spell_ignore(self, word: str) -> None:
+        if self.spell is not None:
+            self.spell.ignore(word)
+            self._spell_rehighlight()
 
     # --- Versionierung ---------------------------------------------------------
 
