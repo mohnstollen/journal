@@ -302,3 +302,64 @@ class TagPanel(QWidget):
         jump = item.data(0, Qt.UserRole)
         if jump is not None:
             self.jumpRequested.emit(jump)
+
+
+# --------------------------------------------------------------------------
+# Backlinks
+# --------------------------------------------------------------------------
+
+class BacklinkPanel(QWidget):
+    """Wer verweist auf die gerade offene Woche?"""
+
+    jumpRequested = Signal(object)
+
+    def __init__(self, index: JournalIndex, parent=None):
+        super().__init__(parent)
+        self.index = index
+        self.week: IsoWeek | None = None
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        lay = _vbox(self)
+        lay.addWidget(self.summary)
+        lay.addWidget(self.tree, 1)
+        self.tree.itemClicked.connect(self._clicked)
+        self.tree.itemActivated.connect(self._clicked)
+
+    def set_week(self, week: IsoWeek | None) -> None:
+        self.week = week
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.tree.clear()
+        if self.week is None:
+            self.summary.setText("Keine Woche geöffnet.")
+            return
+        links = self.index.backlinks(self.week)
+        if not links:
+            self.summary.setText(f"Keine Verweise auf {self.week}.\n"
+                                 f"Verlinken mit [[{self.week.year}/{self.week.label}]] "
+                                 "oder [[JJJJ-MM-TT]] für einen Tag.")
+            return
+        sources = len({h.path for h in links})
+        self.summary.setText(f"{len(links)} {'Verweis' if len(links) == 1 else 'Verweise'} auf "
+                             f"{self.week} aus {sources} {'Woche' if sources == 1 else 'Wochen'}")
+        groups: dict = {}
+        for h in links:
+            parent = groups.get(h.path)
+            if parent is None:
+                parent = QTreeWidgetItem([str(h.week) if h.week else h.path.name])
+                bold(parent)
+                self.tree.addTopLevelItem(parent)
+                groups[h.path] = parent
+            target = f"→ {short_day(h.target.day)}  " if h.target.day else ""
+            item = QTreeWidgetItem(parent, [f"{short_day(h.day)}   {target}{clip(h.line_text.strip(), 80)}"])
+            item.setToolTip(0, h.line_text.strip())
+            item.setData(0, Qt.UserRole, Jump(h.path, h.week, h.line, h.column, h.length))
+        self.tree.expandAll()
+
+    def _clicked(self, item: QTreeWidgetItem) -> None:
+        jump = item.data(0, Qt.UserRole)
+        if jump is not None:
+            self.jumpRequested.emit(jump)

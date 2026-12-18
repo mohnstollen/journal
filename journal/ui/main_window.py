@@ -14,13 +14,14 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.index import JournalIndex, Todo
+from ..core.links import LinkTarget, parse_link_target, week_link
 from ..core.search import SearchHit
 from ..core.store import JournalStore, read_text, write_text_atomic
 from ..core.weeks import IsoWeek, day_at_line, find_days, week_from_path
 from .dialogs import WeekDialog
 from .document import DocumentTab, SaveResult
 from .heatmap import HeatmapPanel
-from .panels import Jump, OnThisDayPanel, TagPanel, TodoPanel
+from .panels import BacklinkPanel, Jump, OnThisDayPanel, TagPanel, TodoPanel
 from .search_panel import WEEKDAY_DE, SearchPanel
 
 WORD_RE = re.compile(r"\w+", re.UNICODE)
@@ -78,7 +79,12 @@ class MainWindow(QMainWindow):
         self.tag_panel = TagPanel(self.index)
         self.tag_panel.jumpRequested.connect(self.jump)
         self.tag_dock = self._dock("Tags und Personen", self.tag_panel, Qt.RightDockWidgetArea)
-        for dock in (self.on_this_day_dock, self.todo_dock, self.tag_dock):
+        self.backlinks = BacklinkPanel(self.index)
+        self.backlinks.jumpRequested.connect(self.jump)
+        self.backlink_dock = self._dock("Backlinks", self.backlinks, Qt.RightDockWidgetArea)
+        self._known_weeks: set[IsoWeek] = set()
+        self._link_targets: list[str] = []
+        for dock in (self.on_this_day_dock, self.todo_dock, self.tag_dock, self.backlink_dock):
             self.tabifyDockWidget(self.search_dock, dock)
             dock.hide()
         self.heatmap = HeatmapPanel(self.index)
@@ -156,6 +162,8 @@ class MainWindow(QMainWindow):
                            "Ctrl+Shift+O", "Offene Todos aus allen Wochen")
         self.act_heatmap = A("Kalender", self.show_heatmap, "Ctrl+Shift+H",
                              "Kalender-Heatmap: Textmenge pro Tag, Klick springt hin")
+        self.act_backlinks = A("Backlinks", lambda: self._show_dock(self.backlink_dock), "Ctrl+Shift+B",
+                               "Welche Wochen verweisen auf die offene Woche? (Links: [[2025/KW12]])")
         self.act_tags = A("Tags", lambda: self._show_dock(self.tag_dock, self.tag_panel.filter),
                           "Ctrl+Shift+L", "#tags und @personen (Strg+Klick auf einen Tag im Text)")
 
@@ -168,6 +176,8 @@ class MainWindow(QMainWindow):
         self.act_quote = A("❝", lambda: ed("toggle_line_prefix", "> "), "Ctrl+Shift+Q", "Zitat")
         self.act_code = A("</>", lambda: ed("insert_code"), "Ctrl+Shift+K", "Code")
         self.act_link = A("🔗", lambda: ed("insert_link"), "Ctrl+K", "Link")
+        self.act_wikilink = A("[[ ]]", lambda: ed("insert_internal_link"), "Ctrl+Shift+I",
+                              "Interner Link auf eine Woche oder einen Tag")
         self.act_rule = A("—", lambda: ed("insert_rule"), "Ctrl+Shift+-", "Trennlinie")
         self.act_time = A("🕑", lambda: ed("insert_timestamp"), "Ctrl+Shift+T", "Zeitstempel einfügen")
 
@@ -186,7 +196,7 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&Format")
         for a in (self.act_bold, self.act_italic, self.act_heading, None, self.act_bullet,
                   self.act_numbered, self.act_task, self.act_quote, None, self.act_code,
-                  self.act_link, self.act_rule, None, self.act_time):
+                  self.act_link, self.act_wikilink, self.act_rule, None, self.act_time):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu("&Ansicht")
         m.addAction(self.act_preview)
@@ -195,9 +205,11 @@ class MainWindow(QMainWindow):
         m.addAction(self.act_todos)
         m.addAction(self.act_tags)
         m.addAction(self.act_heatmap)
+        m.addAction(self.act_backlinks)
         m.addSeparator()
         for dock in (self.tree_dock, self.outline_dock, self.search_dock,
-                     self.on_this_day_dock, self.todo_dock, self.tag_dock, self.heatmap_dock):
+                     self.on_this_day_dock, self.todo_dock, self.tag_dock, self.heatmap_dock,
+                     self.backlink_dock):
             m.addAction(dock.toggleViewAction())
 
         tb = QToolBar("Werkzeuge")
@@ -207,7 +219,7 @@ class MainWindow(QMainWindow):
                   self.act_heading, self.act_bullet, self.act_numbered, self.act_task,
                   self.act_quote, self.act_code, self.act_link, self.act_rule, self.act_time,
                   None, self.act_preview, self.act_search, self.act_on_this_day, self.act_todos,
-                  self.act_tags, self.act_heatmap):
+                  self.act_tags, self.act_heatmap, self.act_backlinks):
             tb.addSeparator() if a is None else tb.addAction(a)
         self.addToolBar(tb)
 
@@ -245,6 +257,7 @@ class MainWindow(QMainWindow):
             self.tree.topLevelItem(0).setExpanded(True)
         self._watch_dirs()
         self._update_conflicts()
+        self._update_link_targets()
         if hasattr(self, "_index_timer"):
             self._index_timer.start()
 
@@ -290,6 +303,10 @@ class MainWindow(QMainWindow):
         tab.message.connect(lambda msg: self.statusBar().showMessage(msg, 6000))
         tab.editor.textChanged.connect(self._on_edit)
         tab.editor.tagActivated.connect(self.show_tag)
+        tab.linkActivated.connect(self.open_link)
+        tab.editor.set_link_targets(self._link_targets)
+        tab.editor.highlighter.link_exists = self._link_exists
+        tab.editor.highlighter.rehighlight()
         tab.saved.connect(lambda _p: self._index_timer.start())
         idx = self.tabs.addTab(tab, tab.title)
         self.tabs.setTabToolTip(idx, str(path))
@@ -342,6 +359,7 @@ class MainWindow(QMainWindow):
         self.refresh_outline()
         self._update_words()
         tab = self.current_tab()
+        self.backlinks.set_week(tab.week if tab else None)
         if tab and tab.week:
             self._select_in_tree(tab.week)
 
@@ -402,7 +420,7 @@ class MainWindow(QMainWindow):
         self.search.store = self.store
         self.index = JournalIndex(self.store)
         self.index.refresh()
-        for panel in (self.on_this_day, self.todos, self.tag_panel, self.heatmap):
+        for panel in (self.on_this_day, self.todos, self.tag_panel, self.heatmap, self.backlinks):
             panel.index = self.index
         self.refresh_panels()
         self.settings.setValue("root", str(self.store.root))
@@ -467,6 +485,7 @@ class MainWindow(QMainWindow):
         self.todos.refresh()
         self.tag_panel.refresh()
         self.heatmap.refresh()
+        self.backlinks.refresh()
 
     def _show_dock(self, dock: QDockWidget, focus=None) -> None:
         dock.show()
@@ -504,6 +523,44 @@ class MainWindow(QMainWindow):
                 return
         tab.editor.go_to(0, top=True)
         self.statusBar().showMessage(f"Keine Überschrift für den {day:%d.%m.%Y} in {week}", 5000)
+
+    # --- Interne Links -------------------------------------------------------
+
+    def _link_exists(self, target: LinkTarget) -> bool:
+        return target.week in self._known_weeks
+
+    def _update_link_targets(self) -> None:
+        """Vorschlagsliste und Rot-Markierung kaputter Links aktuell halten."""
+        files = self.store.week_files()
+        weeks = {wf.week for wf in files}
+        if weeks == self._known_weeks and self._link_targets:
+            return
+        self._known_weeks = weeks
+        self._link_targets = [f"{week_link(wf.week)}  {wf.week.monday:%d.%m.}–{wf.week.sunday:%d.%m.%Y}"
+                              for wf in reversed(files)]
+        for tab in self.all_tabs():
+            tab.editor.set_link_targets(self._link_targets)
+            tab.editor.highlighter.rehighlight()
+
+    def open_link(self, text: str) -> None:
+        target = parse_link_target(text)
+        if target is None:
+            self.statusBar().showMessage(
+                f"Unbekanntes Linkziel „{text}“ – möglich sind z. B. [[2025/KW12]] oder [[2025-03-12]]", 8000)
+            return
+        if not self.store.exists(target.week):
+            r = QMessageBox.question(
+                self, "Woche anlegen?",
+                f"{target.week} ({target.week.range_text()}) gibt es noch nicht.\n"
+                "Aus dem Template anlegen und öffnen?")
+            if r != QMessageBox.Yes:
+                return
+            self.store.create_week(target.week)
+            self.refresh_tree()
+        if target.day:
+            self.open_day(target.day)
+        else:
+            self.open_week(target.week)
 
     def jump(self, j: Jump) -> None:
         tab = self.open_path(j.path, j.week)

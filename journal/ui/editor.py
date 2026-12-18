@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtCore import QEvent, QStringListModel, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFont, QFontDatabase, QKeyEvent, QKeySequence, QSyntaxHighlighter, QTextCharFormat,
     QTextCursor, QTextDocument,
 )
-from PySide6.QtWidgets import QPlainTextEdit
+from PySide6.QtWidgets import QCompleter, QPlainTextEdit
 
 from ..core.index import find_tags
+from ..core.links import LinkTarget, find_links
 from ..core.weeks import DAY_HEADING_RE
 
 LIST_PREFIX_RE = re.compile(
@@ -58,6 +60,13 @@ class MarkdownHighlighter(QSyntaxHighlighter):
         self.done = QTextCharFormat()
         self.done.setForeground(muted)
         self.done.setFontStrikeOut(True)
+        self.broken = QTextCharFormat()
+        self.broken.setForeground(QColor("#c0392b"))
+        self.broken.setUnderlineStyle(QTextCharFormat.DotLine)
+        self.broken.setUnderlineColor(QColor("#c0392b"))
+        # Wird vom Hauptfenster gesetzt: existiert das Linkziel?
+        self.link_exists: Callable[[LinkTarget], bool] | None = None
+
         self.tag = QTextCharFormat()
         self.tag.setForeground(QColor("#2e8b57"))
 
@@ -66,7 +75,6 @@ class MarkdownHighlighter(QSyntaxHighlighter):
             (re.compile(r"(?<![*_\w])([*_])(?![*_\s])(.+?)(?<![*_\s])\1(?![*_\w])"), self.italic),
             (re.compile(r"`[^`]+`"), self.code),
             (re.compile(r"\[[^\]]*\]\([^)]*\)|<https?://[^>]+>|https?://\S+"), self.link),
-            (re.compile(r"\[\[[^\]]+\]\]"), self.link),
         ]
 
     def _fmt(self, text: str, start: int, length: int, fmt: QTextCharFormat) -> None:
@@ -107,10 +115,14 @@ class MarkdownHighlighter(QSyntaxHighlighter):
                 self._fmt(text, m.start(), m.end() - m.start(), fmt)
         for _kind, name, col in find_tags(text):
             self._fmt(text, col, len(name) + 1, self.tag)
+        for link in find_links(text):
+            ok = link.target is not None and (self.link_exists is None or self.link_exists(link.target))
+            self._fmt(text, link.column, link.length, self.link if ok else self.broken)
 
 
 class MarkdownEditor(QPlainTextEdit):
     tagActivated = Signal(str, str)   # Strg+Klick auf #tag / @person: (art, name)
+    linkActivated = Signal(str)       # Strg+Klick auf [[ziel]]: Zieltext
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -123,6 +135,16 @@ class MarkdownEditor(QPlainTextEdit):
         self.setTabStopDistance(self.fontMetrics().horizontalAdvance(" ") * 4)
         self.document().setDocumentMargin(12)
         self.highlighter = MarkdownHighlighter(self.document())
+
+        # Vorschläge beim Tippen von "[["
+        self._link_model = QStringListModel(self)
+        self.completer = QCompleter(self._link_model, self)
+        self.completer.setWidget(self)
+        self.completer.setCaseSensitivity(Qt.CaseInsensitive)
+        self.completer.setFilterMode(Qt.MatchContains)
+        self.completer.setCompletionMode(QCompleter.PopupCompletion)
+        self.completer.setMaxVisibleItems(12)
+        self.completer.activated.connect(self._insert_completion)
 
     # --- Navigation --------------------------------------------------------
 
@@ -294,28 +316,120 @@ class MarkdownEditor(QPlainTextEdit):
                     return True
         return super().event(e)
 
-    def tag_at(self, cursor: QTextCursor) -> tuple[str, str] | None:
+    @staticmethod
+    def _py_index(cursor: QTextCursor) -> int:
+        """Qt-Position im Block (UTF-16) als Python-Index."""
         text = cursor.block().text()
-        # Qt-Position (UTF-16) in Python-Index umrechnen
         target, idx = cursor.positionInBlock(), 0
         while idx < len(text) and u16(text[:idx]) < target:
             idx += 1
-        for kind, name, col in find_tags(text):
+        return idx
+
+    def tag_at(self, cursor: QTextCursor) -> tuple[str, str] | None:
+        idx = self._py_index(cursor)
+        for kind, name, col in find_tags(cursor.block().text()):
             if col <= idx <= col + len(name) + 1:
                 return kind, name
         return None
 
+    def link_at(self, cursor: QTextCursor) -> str | None:
+        idx = self._py_index(cursor)
+        for link in find_links(cursor.block().text()):
+            if link.column <= idx <= link.column + link.length:
+                return link.target_text
+        return None
+
     def mouseReleaseEvent(self, e) -> None:  # noqa: N802
         if e.button() == Qt.LeftButton and e.modifiers() & Qt.ControlModifier:
-            tag = self.tag_at(self.cursorForPosition(e.position().toPoint()))
+            cursor = self.cursorForPosition(e.position().toPoint())
+            link = self.link_at(cursor)
+            if link:
+                self.linkActivated.emit(link)
+                return
+            tag = self.tag_at(cursor)
             if tag:
                 self.tagActivated.emit(*tag)
                 return
         super().mouseReleaseEvent(e)
 
+    def mouseMoveEvent(self, e) -> None:  # noqa: N802
+        # Mit gedrückter Strg-Taste zeigt die Hand, dass Links/Tags klickbar sind
+        clickable = False
+        if e.modifiers() & Qt.ControlModifier:
+            cursor = self.cursorForPosition(e.position().toPoint())
+            clickable = bool(self.link_at(cursor) or self.tag_at(cursor))
+        self.viewport().setCursor(Qt.PointingHandCursor if clickable else Qt.IBeamCursor)
+        super().mouseMoveEvent(e)
+
+    def keyReleaseEvent(self, e: QKeyEvent) -> None:  # noqa: N802
+        if e.key() == Qt.Key_Control:
+            self.viewport().setCursor(Qt.IBeamCursor)
+        super().keyReleaseEvent(e)
+
+    # --- Vorschläge für interne Links --------------------------------------
+
+    def set_link_targets(self, targets: list[str]) -> None:
+        """Einträge wie '2026/KW51  14.12.–20.12.' – eingefügt wird der Teil vor dem Leerraum."""
+        self._link_model.setStringList(targets)
+
+    def insert_internal_link(self) -> None:
+        """Fügt '[[' ein und zeigt die Wochenliste."""
+        self.textCursor().insertText("[[")
+        self.completer.setCompletionPrefix("\0")   # Vorschlagsliste sicher neu aufbauen
+        self._update_completer()
+
+    def _link_prefix(self) -> str | None:
+        c = self.textCursor()
+        before = c.block().text()[: self._py_index(c)]
+        m = re.search(r"\[\[([^\[\]|\n]*)$", before)
+        return m.group(1) if m else None
+
+    def _update_completer(self) -> None:
+        prefix = self._link_prefix()
+        popup = self.completer.popup()
+        if prefix is None or not self._link_model.rowCount():
+            popup.hide()
+            return
+        if prefix != self.completer.completionPrefix():
+            self.completer.setCompletionPrefix(prefix)
+            popup.setCurrentIndex(self.completer.completionModel().index(0, 0))
+        if self.completer.completionCount() == 0:
+            popup.hide()
+            return
+        rect = self.cursorRect()
+        rect.setWidth(popup.sizeHintForColumn(0) + popup.verticalScrollBar().sizeHint().width() + 8)
+        self.completer.complete(rect)
+
+    def _insert_completion(self, text: str) -> None:
+        prefix = self._link_prefix()
+        if prefix is None:
+            return
+        target = text.split()[0]
+        c = self.textCursor()
+        c.beginEditBlock()
+        c.movePosition(QTextCursor.Left, QTextCursor.KeepAnchor, u16(prefix))
+        c.insertText(target)
+        after = QTextCursor(c)
+        after.movePosition(QTextCursor.Right, QTextCursor.KeepAnchor, 2)
+        if after.selectedText() == "]]":
+            c.movePosition(QTextCursor.Right, QTextCursor.MoveAnchor, 2)
+        else:
+            c.insertText("]]")
+        c.endEditBlock()
+        self.setTextCursor(c)
+        self.completer.popup().hide()
+
     # --- Listen beim Enter fortsetzen -------------------------------------
 
     def keyPressEvent(self, e: QKeyEvent) -> None:  # noqa: N802
+        if self.completer.popup().isVisible() and e.key() in (
+                Qt.Key_Return, Qt.Key_Enter, Qt.Key_Escape, Qt.Key_Tab, Qt.Key_Backtab):
+            e.ignore()   # die Vorschlagsliste übernimmt
+            return
+        self._handle_key(e)
+        self._update_completer()
+
+    def _handle_key(self, e: QKeyEvent) -> None:
         if (e.key() in (Qt.Key_Return, Qt.Key_Enter)
                 and not e.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier)
                 and not self.textCursor().hasSelection()):

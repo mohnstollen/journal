@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
 
+from .links import LinkTarget, find_links
 from .store import JournalStore, read_text
 from .weeks import DayMarker, IsoWeek, day_at_line, find_days
 
@@ -74,6 +75,17 @@ class TagHit(Location):
         return (self.kind, self.name.lower())
 
 
+@dataclass(frozen=True)
+class LinkHit(Location):
+    """Ein [[Link]] in einer Datei (Location = Quelle)."""
+
+    target_text: str
+    target: LinkTarget | None   # None = ungültiges Ziel
+    column: int
+    length: int
+    line_text: str
+
+
 @dataclass
 class TagSummary:
     kind: str
@@ -109,6 +121,7 @@ class _FileIndex:
     todos: list[Todo]
     tags: list[TagHit]
     words: dict[date, int]
+    links: list[LinkHit] = field(default_factory=list)
 
 
 def _parse(path: Path, week: IsoWeek | None, stamp: tuple[int, int], text: str) -> _FileIndex:
@@ -117,6 +130,7 @@ def _parse(path: Path, week: IsoWeek | None, stamp: tuple[int, int], text: str) 
     markers = find_days(text)
     todos: list[Todo] = []
     tags: list[TagHit] = []
+    links: list[LinkHit] = []
     in_fence = False
     for i, line in enumerate(lines):
         if line.lstrip().startswith(("```", "~~~")):
@@ -129,6 +143,11 @@ def _parse(path: Path, week: IsoWeek | None, stamp: tuple[int, int], text: str) 
         if m and m.group("state") == " ":
             day = day_at_line(markers, i)
             todos.append(Todo(path, week, i, day, m.group("text").strip(), line, m.start("state") - 1))
+        if "[[" in line:
+            src_day = day if day is not None else day_at_line(markers, i)
+            for fl in find_links(line):
+                links.append(LinkHit(path, week, i, src_day, fl.target_text, fl.target,
+                                     fl.column, fl.length, line))
         found = find_tags(line)
         if found:
             day = day if day is not None else day_at_line(markers, i)
@@ -140,7 +159,7 @@ def _parse(path: Path, week: IsoWeek | None, stamp: tuple[int, int], text: str) 
         n = sum(len(WORD_RE.findall(line)) for line in lines[m.line + 1:end])
         if n:
             words[m.date] = words.get(m.date, 0) + n
-    return _FileIndex(path, week, stamp, lines, markers, todos, tags, words)
+    return _FileIndex(path, week, stamp, lines, markers, todos, tags, words, links)
 
 
 @dataclass(frozen=True)
@@ -260,6 +279,17 @@ class JournalIndex:
                 if {h.key for h in hits} >= keys:
                     out.append(self._entry(f, day, hits))
         return out
+
+    # --- Links ---------------------------------------------------------------
+
+    def links(self) -> list[LinkHit]:
+        return [h for f in self._sorted() for h in f.links]
+
+    def backlinks(self, week: IsoWeek) -> list[LinkHit]:
+        """Links aus *anderen* Wochen auf diese Woche (oder einen ihrer Tage),
+        neueste Quelle zuerst."""
+        return [h for h in self.links()
+                if h.target is not None and h.target.week == week and h.week != week]
 
     # --- Statistik ----------------------------------------------------------
 

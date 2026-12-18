@@ -7,12 +7,13 @@ from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QTextCursor
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QPushButton, QSplitter, QTextBrowser, QVBoxLayout, QWidget,
 )
 
+from ..core.links import links_to_markdown
 from ..core.store import read_text, write_text_atomic
 from ..core.weeks import IsoWeek, day_heading, find_days
 from .editor import MarkdownEditor
@@ -64,6 +65,7 @@ class DocumentTab(QWidget):
     modifiedChanged = Signal(bool)
     saved = Signal(Path)
     message = Signal(str)
+    linkActivated = Signal(str)   # internes Linkziel, z. B. "2025/KW12"
 
     def __init__(self, path: Path, week: IsoWeek | None, parent=None):
         super().__init__(parent)
@@ -75,7 +77,9 @@ class DocumentTab(QWidget):
         self.info = InfoBar()
         self.editor = MarkdownEditor()
         self.preview = QTextBrowser()
-        self.preview.setOpenExternalLinks(True)
+        self.preview.setOpenLinks(False)
+        self.preview.anchorClicked.connect(self._preview_link)
+        self.editor.linkActivated.connect(self.linkActivated)
         self.preview.document().setDocumentMargin(16)
         self.preview.hide()
 
@@ -225,8 +229,14 @@ class DocumentTab(QWidget):
             return
         bar = self.preview.verticalScrollBar()
         ratio = bar.value() / bar.maximum() if bar.maximum() else 0
-        self.preview.setMarkdown(self.text())
+        self.preview.setMarkdown(links_to_markdown(self.text()))
         bar.setValue(round(ratio * bar.maximum()))
+
+    def _preview_link(self, url: QUrl) -> None:
+        if url.scheme() == "journal":
+            self.linkActivated.emit(url.path())
+        elif url.scheme():
+            QDesktopServices.openUrl(url)
 
     # --- Tage --------------------------------------------------------------
 
